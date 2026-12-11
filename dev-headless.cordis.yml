@@ -1,5 +1,6 @@
 # dsh-knowledge-base 开发 overlay（headless：不含 web 端点）
-# 验证 host 工具（kb_query / kb_import / kb_list / kb_update / kb_delete）。
+# 验证 host 工具（kb_query / kb_import / kb_list / kb_update / kb_delete
+#              / kb_folder_sync / kb_folder_status）。
 #
 # 用法：先运行 `node scripts/link-official-deps.mjs` 链接官方 @deepseek-ai 包，
 # 并把本插件目录链接进目标 profile 的 node_modules（或用 `dsh plugin add` 安装），
@@ -14,3 +15,13 @@
       config:
         # 默认不预置分类（通用插件）；按需在 UI 中新建目录，或在此配置。
         categories: []
+        # 监控目录：headless 验证时可用 kb_folder_sync 手动触发。
+        folders:
+          - path: ./.test-workspace/sync-tree
+            label: 测试文档
+        sync:
+          watch: false         # headless 验证不需要监听
+          rescanMinutes: 0     # 关掉定时兜底，避免干扰测试
+          maxFileMB: 50
+          maxFiles: 1000
+          pythonPath: ''

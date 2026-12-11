@@ -41,6 +41,32 @@ interface ClassifySuggestion {
   error?: string
 }
 
+/** 监控目录同步状态（/api/kb/folders）。 */
+interface FolderStatus {
+  label: string
+  path: string
+  categoryDepth: number
+  files: number
+  ok: number
+  error: number
+  skipped: number
+  chunks: number
+}
+
+interface ProblemFile {
+  source: string
+  status: string
+  message: string | null
+  updatedAt: string
+}
+
+interface FoldersPayload {
+  folders: FolderStatus[]
+  sync: { watch: boolean; rescanMinutes: number; maxFileMB: number; maxFiles: number }
+  office: { pythonAvailable: boolean; pythonPath: string | null }
+  problems: ProblemFile[]
+}
+
 interface FolderInfo {
   category: string
   files: FileInfo[]
@@ -67,72 +93,97 @@ type Moving = { source: string } | null
 /** 文件分组折叠状态（默认展开，记录被折叠的文件）。 */
 type Collapsed = Set<string> | null
 
+/**
+ * 全部颜色 / 圆角 / 阴影走 DSH 主题 token（`--dsw-alias-*`、`--dsw-radius-*`、
+ * `--dsw-shadow-*`），随 light / dark 与「跟随系统」自动切换；不再写死色值。
+ */
 const card: React.CSSProperties = {
-  border: '1px solid #e5e7eb', borderRadius: 10, padding: '14px 16px',
-  background: '#fff', boxShadow: '0 1px 3px rgba(16,24,40,.06)',
+  border: '.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-lg)',
+  padding: '14px 16px', background: 'var(--dsw-alias-card-fill)',
+  color: 'var(--dsw-alias-label-primary)', boxShadow: 'var(--dsw-shadow-lv1)',
 }
 
-const heading: React.CSSProperties = { margin: '0 0 4px', fontSize: 16, fontWeight: 600 }
+const heading: React.CSSProperties = {
+  margin: '0 0 4px', fontSize: 16, fontWeight: 600, color: 'var(--dsw-alias-label-primary)',
+}
 
-const sub: React.CSSProperties = { margin: '0 0 12px', fontSize: 12.5, color: '#6b7280' }
+const sub: React.CSSProperties = { margin: '0 0 12px', fontSize: 12.5, color: 'var(--dsw-alias-label-secondary)' }
 
 const dropZone: React.CSSProperties = {
-  border: '2px dashed #cbd5e1', borderRadius: 8, padding: '18px',
-  textAlign: 'center', fontSize: 13, color: '#6b7280', cursor: 'pointer',
-  background: '#f9fafb', transition: 'border-color .15s',
+  border: '1px dashed var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-md)',
+  padding: '18px', textAlign: 'center', fontSize: 13, color: 'var(--dsw-alias-label-secondary)',
+  cursor: 'pointer', background: 'var(--dsw-alias-interactive-bg-hover)',
+  transition: 'border-color .15s, background .15s',
 }
 
 const breadcrumb: React.CSSProperties = {
   display: 'flex', alignItems: 'center', gap: 6, fontSize: 13.5,
-  padding: '2px 0 10px', color: '#6b7280', flexWrap: 'wrap',
+  padding: '2px 0 10px', color: 'var(--dsw-alias-label-tertiary)', flexWrap: 'wrap',
 }
 
-const crumb: React.CSSProperties = { cursor: 'pointer', color: '#2563eb', fontWeight: 500 }
+const crumb: React.CSSProperties = { cursor: 'pointer', color: 'var(--dsw-alias-link)', fontWeight: 500 }
 
-const crumbCurrent: React.CSSProperties = { color: '#1f2937', fontWeight: 600 }
+const crumbCurrent: React.CSSProperties = { color: 'var(--dsw-alias-label-primary)', fontWeight: 600 }
 
 const backBtn: React.CSSProperties = {
-  border: '1px solid #d1d5db', background: '#fff', borderRadius: 6,
-  padding: '2px 10px', fontSize: 12, cursor: 'pointer', color: '#374151',
+  border: '.5px solid var(--dsw-alias-border-l3)', background: 'transparent',
+  borderRadius: 'var(--dsw-radius-sm)', padding: '2px 10px', fontSize: 12,
+  cursor: 'pointer', color: 'var(--dsw-alias-label-primary)',
 }
 
 const row: React.CSSProperties = {
   display: 'flex', alignItems: 'center', gap: 10, padding: '9px 10px',
-  borderRadius: 6, fontSize: 13, cursor: 'pointer',
+  borderRadius: 'var(--dsw-radius-sm)', fontSize: 13, cursor: 'pointer',
 }
 
 const rowActions: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }
 
 const smallBtn: React.CSSProperties = {
-  border: '1px solid #d1d5db', background: '#fff', borderRadius: 6,
-  padding: '2px 8px', fontSize: 11.5, cursor: 'pointer', color: '#374151',
+  border: '.5px solid var(--dsw-alias-border-l3)', background: 'transparent',
+  borderRadius: 'var(--dsw-radius-sm)', padding: '2px 8px', fontSize: 11.5,
+  cursor: 'pointer', color: 'var(--dsw-alias-label-primary)',
 }
 
 const primaryBtn: React.CSSProperties = {
-  border: '1px solid #2563eb', background: '#2563eb', color: '#fff',
-  borderRadius: 6, padding: '2px 8px', fontSize: 11.5, cursor: 'pointer',
+  border: '1px solid transparent', background: 'var(--dsw-alias-button-primary-fill)',
+  color: 'var(--dsw-alias-label-primary-foreground)', borderRadius: 'var(--dsw-radius-sm)',
+  padding: '2px 8px', fontSize: 11.5, cursor: 'pointer',
 }
 
 const renameInput: React.CSSProperties = {
-  border: '1px solid #2563eb', borderRadius: 6, padding: '3px 8px',
-  fontSize: 13, outline: 'none', width: 260,
+  border: '1px solid var(--dsw-alias-border-l3)', background: 'var(--dsw-specific-input-major)',
+  color: 'var(--dsw-alias-label-primary)', borderRadius: 'var(--dsw-radius-sm)',
+  padding: '3px 8px', fontSize: 13, width: 260,
 }
 
 const iconSize: React.CSSProperties = { fontSize: 18, flexShrink: 0 }
 
-const meta: React.CSSProperties = { fontSize: 11.5, color: '#9ca3af', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }
+const meta: React.CSSProperties = { fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }
 
 const inputStyle: React.CSSProperties = {
-  border: '1px solid #d1d5db', borderRadius: 8, padding: '8px 12px',
-  fontSize: 13, outline: 'none', flex: 1,
+  border: '1px solid var(--dsw-alias-border-l3)', background: 'var(--dsw-specific-input-major)',
+  color: 'var(--dsw-alias-label-primary)', borderRadius: 'var(--dsw-radius-md)',
+  padding: '8px 12px', fontSize: 13, flex: 1,
 }
 
 const button: React.CSSProperties = {
-  border: '1px solid #d1d5db', background: '#fff', borderRadius: 8,
-  padding: '8px 14px', fontSize: 13, cursor: 'pointer', color: '#2563eb',
+  border: '.5px solid var(--dsw-alias-border-l3)', background: 'transparent',
+  borderRadius: 'var(--dsw-radius-md)', padding: '8px 14px', fontSize: 13,
+  cursor: 'pointer', color: 'var(--dsw-alias-label-primary)',
 }
 
-const primaryButton: React.CSSProperties = { ...button, background: '#2563eb', color: '#fff', borderColor: '#2563eb' }
+const primaryButton: React.CSSProperties = {
+  ...button, background: 'var(--dsw-alias-button-primary-fill)',
+  color: 'var(--dsw-alias-label-primary-foreground)', borderColor: 'transparent',
+}
+
+/**
+ * 行内样式表达不了的部分（如 ::placeholder 伪元素）用一段作用域限定的 CSS 补齐。
+ * 颜色全部走 token，light / dark 都会自动跟随。
+ */
+const panelCss = `
+.kb-panel input::placeholder { color: var(--dsw-alias-label-tertiary); opacity: 1 }
+`
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
   const res = await fetch(url, {
@@ -215,6 +266,10 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
   const [classifying, setClassifying] = useState(false)
   const [suggestions, setSuggestions] = useState<ClassifySuggestion[] | null>(null)
   const [accepted, setAccepted] = useState<Set<number>>(new Set())
+  // 文件夹同步状态
+  const [folderStatus, setFolderStatus] = useState<FoldersPayload | null>(null)
+  const [rescanning, setRescanning] = useState(false)
+  const [showProblems, setShowProblems] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const editInput = useRef<HTMLInputElement>(null)
   const createInput = useRef<HTMLInputElement>(null)
@@ -229,7 +284,45 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
     }
   }, [])
 
+  /** 拉取监控目录同步状态（只读，不触发扫描）。 */
+  const refreshFolders = useCallback(async () => {
+    try {
+      const data = await getJson<FoldersPayload>('/api/kb/folders')
+      setFolderStatus(data)
+    } catch (error) {
+      // 未配置监控目录或旧版本端点缺失时不打扰用户。
+      console.debug('knowledge-base: folders unavailable', error)
+    }
+  }, [])
+
   useEffect(() => { void refresh() }, [refresh])
+  useEffect(() => { void refreshFolders() }, [refreshFolders])
+
+  /** 手动触发一次重扫（全量）。 */
+  const rescanFolders = useCallback(async () => {
+    setRescanning(true)
+    try {
+      const result = await postJson<{
+        scanned: number; added: number; updated: number; removed: number; failed: number; note?: string; error?: string
+      }>('/api/kb/folder-rescan', {})
+      if (result.error !== undefined) {
+        window.alert(`同步失败：${result.error}`)
+      } else if (result.note !== undefined) {
+        window.alert(result.note)
+      } else {
+        window.alert(
+          `同步完成：扫描 ${result.scanned} 个文件，新增 ${result.added}，更新 ${result.updated}，` +
+          `清理 ${result.removed}，失败 ${result.failed}`,
+        )
+      }
+      await refresh()
+      await refreshFolders()
+    } catch (error) {
+      window.alert(`同步失败：${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      setRescanning(false)
+    }
+  }, [refresh, refreshFolders])
 
   // 编辑框自动聚焦。
   useEffect(() => {
@@ -454,10 +547,20 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
 
   // 与聊天输入框同宽：复用 DSH 的 --dsh-chat-content-width 变量，居中。
   return (
-    <div style={{ maxWidth: 'var(--dsh-chat-content-width)', width: '100%', margin: '0 auto', padding: '20px 24px' }}>
+    <div
+      className="kb-panel"
+      style={{
+        maxWidth: 'var(--dsh-chat-content-width)', width: '100%', margin: '0 auto',
+        padding: '20px 24px', color: 'var(--dsw-alias-label-primary)',
+      }}
+    >
+      <style>{panelCss}</style>
       <div style={{ ...card, marginBottom: 14 }}>
         <h3 style={heading}>知识库</h3>
-        <p style={sub}>支持 md / txt / json / yml / docx / pdf，无大小限制；文件按章节切块，同名重导 = 覆盖更新。</p>
+        <p style={sub}>
+          支持 md / txt / json / yml / csv / docx / xlsx / doc / xls / pdf，无大小限制；
+          文件按章节切块，同名重导 = 覆盖更新。整个文件夹可在插件配置的 folders 中接入自动同步。
+        </p>
 
         <div
           style={dropZone}
@@ -475,28 +578,130 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
         />
 
         {lastImport !== null && lastImport.imported > 0 && (
-          <div style={{ marginTop: 10, fontSize: 12.5, color: '#16a34a', background: '#ecfdf3', borderRadius: 8, padding: '8px 12px' }}>
+          <div style={{ marginTop: 10, fontSize: 12.5, color: 'var(--dsw-alias-state-success-primary)', background: 'var(--dsw-alias-state-success-tertiary)', borderRadius: 'var(--dsw-radius-sm)', padding: '8px 12px' }}>
             ✓ 已导入《{lastImport.source}》：{lastImport.imported} 个条目，分类「{lastImport.category}」（可在目录中重命名 / 移动）
           </div>
         )}
 
         {/* AI 整理入口 */}
-        <div style={{ display: 'flex', gap: 8, marginTop: 12, borderTop: '1px solid #f3f4f6', paddingTop: 12, alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 8, marginTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)', paddingTop: 12, alignItems: 'center' }}>
           <button style={primaryButton} onClick={() => void runClassify()} disabled={classifying}>
             {classifying ? 'AI 分析中…' : '🤖 AI 整理'}
           </button>
-          <span style={{ fontSize: 11.5, color: '#9ca3af' }}>对未分类文件自动建议分类 / 文件名 / 标签，确认后应用</span>
+          <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>对未分类文件自动建议分类 / 文件名 / 标签，确认后应用</span>
         </div>
       </div>
 
+      {/* 监控目录同步状态（仅在配置了 config.folders 时出现） */}
+      {folderStatus !== null && folderStatus.folders.length > 0 && (
+        <div style={{ ...card, marginBottom: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
+            <h3 style={{ ...heading, fontSize: 14, margin: 0 }}>📂 监控目录</h3>
+            <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+              {folderStatus.sync.watch ? '实时监听中' : '仅定时扫描'}
+              {folderStatus.sync.rescanMinutes > 0 ? ` · 每 ${folderStatus.sync.rescanMinutes} 分钟兜底重扫` : ''}
+              {' · '}
+              {folderStatus.office.pythonAvailable ? 'Office 走 Python 解析' : 'Office 走内置解析'}
+            </span>
+            <button
+              style={{ ...smallBtn, marginLeft: 'auto' }}
+              onClick={() => void rescanFolders()}
+              disabled={rescanning}
+            >
+              {rescanning ? '同步中…' : '↻ 立即同步'}
+            </button>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {folderStatus.folders.map((folder) => (
+              <div
+                key={folder.label}
+                style={{
+                  display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5,
+                  padding: '7px 10px', borderRadius: 'var(--dsw-radius-sm)',
+                  background: 'var(--dsw-alias-fill-l1)',
+                }}
+              >
+                <span style={{ fontWeight: 600, color: 'var(--dsw-alias-label-primary)', flexShrink: 0 }}>
+                  {folder.label}
+                </span>
+                <span
+                  style={{
+                    fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', flex: 1, minWidth: 0,
+                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                  }}
+                  title={folder.path}
+                >
+                  {folder.path}
+                </span>
+                <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-secondary)', flexShrink: 0 }}>
+                  {folder.files} 个文件 · {folder.chunks} 个条目
+                </span>
+                {folder.error > 0 && (
+                  <span style={{
+                    fontSize: 11, color: 'var(--dsw-alias-state-error-primary)',
+                    background: 'var(--dsw-alias-state-error-tertiary)',
+                    borderRadius: 999, padding: '1px 8px', flexShrink: 0,
+                  }}>
+                    {folder.error} 个失败
+                  </span>
+                )}
+                {folder.skipped > 0 && (
+                  <span style={{
+                    fontSize: 11, color: 'var(--dsw-alias-state-warning-primary)',
+                    background: 'var(--dsw-alias-state-warning-tertiary)',
+                    borderRadius: 999, padding: '1px 8px', flexShrink: 0,
+                  }}>
+                    {folder.skipped} 个跳过
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+          {folderStatus.problems.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              <button style={smallBtn} onClick={() => setShowProblems((v) => !v)}>
+                {showProblems ? '收起清单' : `查看失败/跳过清单（${folderStatus.problems.length}）`}
+              </button>
+              {showProblems && (
+                <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {folderStatus.problems.map((problem) => (
+                    <div
+                      key={problem.source}
+                      style={{
+                        fontSize: 11.5, padding: '6px 10px', borderRadius: 'var(--dsw-radius-sm)',
+                        background: problem.status === 'error'
+                          ? 'var(--dsw-alias-state-error-tertiary)'
+                          : 'var(--dsw-alias-state-warning-tertiary)',
+                      }}
+                    >
+                      <div style={{
+                        fontWeight: 600,
+                        color: problem.status === 'error'
+                          ? 'var(--dsw-alias-state-error-primary)'
+                          : 'var(--dsw-alias-state-warning-primary)',
+                      }}>
+                        {problem.source}
+                      </div>
+                      <div style={{ color: 'var(--dsw-alias-label-secondary)', marginTop: 2, wordBreak: 'break-all' }}>
+                        {problem.message ?? problem.status}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* AI 建议面板 */}
       {suggestions !== null && (
-        <div style={{ ...card, border: '1px solid #bfdbfe', background: '#eff6ff', marginBottom: 14 }}>
+        <div style={{ ...card, border: '.5px solid var(--dsw-alias-state-business-primary)', background: 'var(--dsw-alias-state-business-tertiary)', marginBottom: 14 }}>
               <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>
                 🤖 AI 建议（只建议，不改动；勾选后点"应用"）
               </div>
               {suggestions.map((s, i) => (
-                <div key={s.source} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0', borderTop: '1px solid #dbeafe', fontSize: 12.5 }}>
+                <div key={s.source} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 0', borderTop: '1px solid var(--dsw-alias-border-l1)', fontSize: 12.5 }}>
                   <input
                     type="checkbox"
                     checked={accepted.has(i)}
@@ -512,12 +717,12 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                   />
                   <span style={{ flex: '0 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.source}</span>
                   {s.error !== undefined ? (
-                    <span style={{ color: '#dc2626', flex: 1 }}>⚠️ {s.error}</span>
+                    <span style={{ color: 'var(--dsw-alias-state-error-primary)', flex: 1 }}>⚠️ {s.error}</span>
                   ) : (
                     <>
-                      <span style={{ color: '#9ca3af' }}>→</span>
-                      <span style={{ color: '#2563eb', fontWeight: 500 }}>{s.category}</span>
-                      <span style={{ color: '#6b7280', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>→</span>
+                      <span style={{ color: 'var(--dsw-alias-link)', fontWeight: 500 }}>{s.category}</span>
+                      <span style={{ color: 'var(--dsw-alias-label-secondary)', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {s.name}
                         {Array.isArray(s.tags) && s.tags.length > 0 ? ` · #${s.tags.join(' #')}` : ''}
                       </span>
@@ -555,7 +760,7 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
             {/* 面包屑 + 返回（根视图无面包屑） */}
             <div style={breadcrumb}>
               {!isRoot && <button style={backBtn} onClick={() => setView({ kind: 'root' })}>← 上一级</button>}
-              {breadcrumbs.length > 0 && <span style={{ color: '#9ca3af' }}>/</span>}
+              {breadcrumbs.length > 0 && <span style={{ color: 'var(--dsw-alias-label-tertiary)' }}>/</span>}
               {breadcrumbs.map((c, i) => (
                 <span key={i} style={c.current ? crumbCurrent : crumb} onClick={c.onClick}>{c.label}</span>
               ))}
@@ -618,11 +823,12 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                           key={folder.category}
                           style={{
                             display: 'flex', alignItems: 'center', gap: 12, padding: '11px 12px',
-                            borderRadius: 8,
+                            borderRadius: 'var(--dsw-radius-sm)',
                             border: editing !== null && editing.kind === 'category' && editing.value === folder.category
-                              ? '2px solid #2563eb'
-                              : hoveredFolder === folder.category ? '1px solid #2563eb' : '1px solid transparent',
-                            cursor: 'pointer', background: hoveredFolder === folder.category ? '#f9fafb' : 'transparent',
+                              ? '1px solid var(--dsw-alias-border-selected)'
+                              : hoveredFolder === folder.category ? '.5px solid var(--dsw-alias-border-l3)' : '.5px solid transparent',
+                            cursor: 'pointer',
+                            background: hoveredFolder === folder.category ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
                             transition: 'border-color .15s, background .15s', position: 'relative',
                           }}
                           onClick={() => setView({ kind: 'category', category: folder.category })}
@@ -631,16 +837,16 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                         >
                           {/* 图标 + 目录名：名称紧跟图标 */}
                           <span style={{ fontSize: 18, flexShrink: 0 }}>📁</span>
-                          <span style={{ fontWeight: 600, fontSize: 14, color: '#1f2937', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          <span style={{ fontWeight: 600, fontSize: 14, color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                             {folder.category}
                           </span>
-                          <span style={{ fontSize: 11.5, color: '#9ca3af', marginLeft: 4, flexShrink: 0 }}>
+                          <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', marginLeft: 4, flexShrink: 0 }}>
                             {folder.files.length > 0 ? `${folder.files.length} 个文件 · ${folder.count} 个条目` : '空目录'}
                           </span>
                           {hoveredFolder === folder.category && (
                             <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
                               <button
-                                style={{ ...smallBtn, border: '1px solid #d1d5db', background: '#fff', borderRadius: 6, padding: '1px 8px', fontSize: 12, cursor: 'pointer', color: '#374151' }}
+                                style={{ ...smallBtn, padding: '1px 8px', fontSize: 12 }}
                                 onClick={() => setEditing({ kind: 'category', value: folder.category })}
                                 title="重命名目录"
                               >
@@ -648,7 +854,7 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                               </button>
                               {folder.files.length === 0 && (
                                 <button
-                                  style={{ ...smallBtn, border: '1px solid #fecaca', background: '#fff', borderRadius: 6, padding: '1px 8px', fontSize: 12, cursor: 'pointer', color: '#dc2626' }}
+                                  style={{ ...smallBtn, padding: '1px 8px', fontSize: 12, color: 'var(--dsw-alias-state-error-primary)', borderColor: 'var(--dsw-alias-state-error-primary)' }}
                                   onClick={() => void deleteCategory(folder.category)}
                                   title="删除空目录"
                                 >
@@ -672,23 +878,23 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                       const fileChunks = categoryEntries.filter((e) => (e.source ?? '(无来源)') === file.source)
                       const collapsed = collapsedFiles?.has(file.source) ?? false
                       return (
-                        <div key={file.source} style={{ border: '1px solid #f0f1f4', borderRadius: 10 }}>
+                        <div key={file.source} style={{ border: '.5px solid var(--dsw-alias-border-l1)', borderRadius: 'var(--dsw-radius-md)' }}>
                           {/* 文件分组头：可折叠 + 重命名 + 移动到 */}
                           <div
-                            style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', cursor: 'pointer', borderRadius: 10 }}
+                            style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 12px', cursor: 'pointer', borderRadius: 'var(--dsw-radius-md)' }}
                             onClick={() => toggleFile(file.source)}
-                            onMouseEnter={(e) => { e.currentTarget.style.background = '#f9fafb' }}
+                            onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)' }}
                             onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent' }}
                           >
-                            <span style={{ fontSize: 11, color: '#9ca3af', width: 12, flexShrink: 0 }}>{collapsed ? '▸' : '▾'}</span>
+                            <span style={{ fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', width: 12, flexShrink: 0 }}>{collapsed ? '▸' : '▾'}</span>
                             <span style={iconSize}>📄</span>
-                            <span style={{ fontWeight: 600, fontSize: 13.5, color: '#1f2937' }}>{file.source}</span>
+                            <span style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--dsw-alias-label-primary)' }}>{file.source}</span>
                             <span style={meta}>{fileChunks.length} 块 · {file.updatedAt}</span>
                             <div style={rowActions} onClick={(e) => e.stopPropagation()}>
                               {moving?.source === file.source && (
                                 <select
                                   autoFocus
-                                  style={{ border: '1px solid #2563eb', borderRadius: 6, padding: '2px 6px', fontSize: 11.5 }}
+                                  style={{ border: '1px solid var(--dsw-alias-border-l3)', background: 'var(--dsw-specific-input-major)', color: 'var(--dsw-alias-label-primary)', borderRadius: 'var(--dsw-radius-sm)', padding: '2px 6px', fontSize: 11.5 }}
                                   value=""
                                   onChange={(e) => { if (e.target.value !== '') void moveTo(file.source, e.target.value) }}
                                   onBlur={() => setMoving(null)}
@@ -699,27 +905,27 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                               )}
                               <button style={smallBtn} onClick={() => setMoving({ source: file.source })}>移动到…</button>
                               <button style={smallBtn} onClick={() => setEditing({ kind: 'file', value: file.source })}>✏️ 重命名</button>
-                              <button style={{ ...smallBtn, color: '#dc2626', borderColor: '#fecaca' }} onClick={() => void deleteFile(file.source)}>🗑 删除</button>
+                              <button style={{ ...smallBtn, color: 'var(--dsw-alias-state-error-primary)', borderColor: 'var(--dsw-alias-state-error-primary)' }} onClick={() => void deleteFile(file.source)}>🗑 删除</button>
                             </div>
                           </div>
                           {/* 文件内容：切块条目直接展示 */}
                           {!collapsed && fileChunks.map((entry) => (
-                            <div key={entry.id} style={{ ...row, cursor: 'default', paddingLeft: 34, borderTop: '1px solid #f5f6f8', borderRadius: 0 }}>
-                              <span style={{ fontSize: 12, color: '#cbd5e1' }}>·</span>
+                            <div key={entry.id} style={{ ...row, cursor: 'default', paddingLeft: 34, borderTop: '1px solid var(--dsw-alias-border-l1)', borderRadius: 0 }}>
+                              <span style={{ fontSize: 12, color: 'var(--dsw-alias-label-dimmed)' }}>·</span>
                               {/* 文本容器：flex 布局保证超长内容省略号截断 */}
                               <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                                <span style={{ fontWeight: 500, color: '#374151', flex: '0 1 auto', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                <span style={{ fontWeight: 500, color: 'var(--dsw-alias-label-primary)', flex: '0 1 auto', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                   {entry.name}
                                 </span>
-                                <span style={{ fontSize: 11.5, color: '#9ca3af', flex: '1 1 auto', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', flex: '1 1 auto', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                                   {entry.summary}
                                 </span>
                                 {entry.tags.map((tag) => (
-                                  <span key={tag} style={{ display: 'inline-block', fontSize: 11, color: '#374151', background: '#f3f4f6', borderRadius: 999, padding: '1px 8px', flexShrink: 0 }}>{tag}</span>
+                                  <span key={tag} style={{ display: 'inline-block', fontSize: 11, color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-markdown-tag)', borderRadius: 999, padding: '1px 8px', flexShrink: 0 }}>{tag}</span>
                                 ))}
                               </div>
                               <button
-                                style={{ ...smallBtn, color: '#9ca3af', borderColor: 'transparent', fontSize: 13, padding: '1px 6px', flexShrink: 0 }}
+                                style={{ ...smallBtn, color: 'var(--dsw-alias-label-tertiary)', borderColor: 'transparent', fontSize: 13, padding: '1px 6px', flexShrink: 0 }}
                                 title="删除这条内容"
                                 onClick={(e) => { e.stopPropagation(); void deleteEntry(entry.id) }}
                               >
@@ -742,12 +948,12 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
             {searchResults.map((entry) => (
               <div key={entry.id} style={{ ...row, cursor: 'default' }}>
                 <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                  <span style={{ color: '#374151', flex: '0 1 auto', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.name}</span>
-                  <span style={{ color: '#9ca3af', fontSize: 11.5, flexShrink: 0 }}>
+                  <span style={{ color: 'var(--dsw-alias-label-primary)', flex: '0 1 auto', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.name}</span>
+                  <span style={{ color: 'var(--dsw-alias-label-tertiary)', fontSize: 11.5, flexShrink: 0 }}>
                     {entry.category} / {entry.source ?? ''}
                   </span>
                 </div>
-                <div style={{ color: '#6b7280', fontSize: 12, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.summary}</div>
+                <div style={{ color: 'var(--dsw-alias-label-secondary)', fontSize: 12, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.summary}</div>
               </div>
             ))}
           </>

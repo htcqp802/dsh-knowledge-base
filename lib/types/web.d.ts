@@ -11,14 +11,22 @@
  *   POST /api/kb/rename-file     文件重命名
  *   POST /api/kb/create-category 新建目录（持久化自定义分类）
  *   POST /api/kb/delete-category 删除空目录
+ *   GET  /api/kb/folders         监控目录与文件同步状态（只读）
+ *   POST /api/kb/folder-rescan   手动触发监控目录同步
  *
- * 注意：端点走本地回环即可（本机 GUI 使用）；如需跨机器访问请由部署方加反代鉴权。
+ * 注意：本行**不实例化扫描器**。扫描/监听只在 host 工具行（./index.ts）进行，
+ * 这里只读 kb_file 表来展示状态，避免两个插件行并发写同一个 SQLite。
+ *
+ * 端点走本地回环即可（本机 GUI 使用）；如需跨机器访问请由部署方加反代鉴权。
  */
 import type { Context } from '@deepseek-ai/cordis';
 import Schema from '@deepseek-ai/schemastery';
+import { type RawFolderConfig, type RawSyncConfig } from './folders.ts';
 export declare const name = "dsh-knowledge-base/web";
 export interface Config {
     categories: string[];
+    folders: RawFolderConfig[];
+    sync: RawSyncConfig;
 }
 export declare const Config: Schema<Config>;
 export declare const inject: string[];

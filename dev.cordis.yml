@@ -12,9 +12,30 @@
       config:
         # 默认不预置分类（通用插件）；按需在 UI 中新建目录，或在此配置。
         categories: []
+        # 监控目录：留空即不启用文件夹同步，仅支持单文件导入。
+        folders:
+          - path: ./.test-workspace/sync-tree
+            label: 测试文档
+            categoryDepth: 1
+        sync:
+          watch: true
+          rescanMinutes: 0     # 开发期关掉定时兜底，避免干扰
+          maxFileMB: 50
+          maxFiles: 1000
+          pythonPath: ''
 
     # Web 上传/管理端点（仅 web 组合需要）
     - id: knowledge-base-web
       name: 'dsh-knowledge-base/web'
       config:
         categories: []
+        folders:
+          - path: ./.test-workspace/sync-tree
+            label: 测试文档
+            categoryDepth: 1
+        sync:
+          watch: true
+          rescanMinutes: 0
+          maxFileMB: 50
+          maxFiles: 1000
+          pythonPath: ''

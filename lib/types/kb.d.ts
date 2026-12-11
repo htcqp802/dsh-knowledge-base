@@ -10,6 +10,10 @@
  *   - source    来源文件（同名重新导入 = 覆盖更新，upsert 语义）
  *   - updated_at 更新时间戳
  *
+ *   kb_file(source, root_label, rel_path, mtime_ms, size, status, message, chunks, updated_at)
+ *   - 文件级同步状态：记录每个被扫描文件的 mtime/size，用于增量判断与失败留存。
+ *   - source 与 kb.source 一致；删除文件时两表同步清理。
+ *
  * 本模块无任何行业绑定数据；示例/行业数据由上层导入。
  */
 import { DatabaseSync } from 'node:sqlite';
@@ -25,6 +29,19 @@ export interface KbRow {
     payload: string;
     tags: string[];
     source: string | null;
+    updatedAt: string;
+}
+/** 文件同步状态（kb_file 表的一行）。 */
+export interface KbFileRow {
+    source: string;
+    rootLabel: string;
+    relPath: string;
+    mtimeMs: number;
+    size: number;
+    /** ok = 已入库；skipped = 主动跳过；error = 解析失败。 */
+    status: 'ok' | 'skipped' | 'error';
+    message: string | null;
+    chunks: number;
     updatedAt: string;
 }
 export interface KbEntryInput {
@@ -83,4 +100,48 @@ export declare function removeCategory(db: DatabaseSync, name: string): boolean;
 export declare function renameCustomCategory(db: DatabaseSync, oldName: string, newName: string): void;
 /** 删除整个文件（该 source 下所有条目）。@returns 删除条目数。 */
 export declare function deleteFile(db: DatabaseSync, source: string): number;
+/**
+ * ── 文件同步状态（kb_file）────────────────────────────────────────────────
+ * 扫描器用这些函数做增量判断、失败留存与状态展示。
+ */
+/** 读取全部文件同步状态。 */
+export declare function listFileStates(db: DatabaseSync): KbFileRow[];
+/** 读取单个文件的同步状态（增量判断用）。 */
+export declare function getFileState(db: DatabaseSync, source: string): KbFileRow | undefined;
+/** 写一条文件同步状态（覆盖式）。 */
+export declare function upsertFileState(db: DatabaseSync, input: {
+    source: string;
+    rootLabel: string;
+    relPath: string;
+    mtimeMs: number;
+    size: number;
+    status: KbFileRow['status'];
+    message?: string | null;
+    chunks: number;
+}): void;
+/** 删除一个文件的同步状态（文件从磁盘消失时）。 */
+export declare function deleteFileState(db: DatabaseSync, source: string): void;
+/**
+ * 替换一个文件在知识库中的全部条目（重新扫描时用）。
+ *
+ * 语义是「先清空该 source 的旧条目，再写入新切块」——这比逐条 upsert 更准确：
+ * 文件改短后，旧的多余切块必须被删掉，否则会残留过期内容。
+ * 整个过程在一个事务里，避免中途失败留下半套数据。
+ *
+ * @returns 写入的条目数。
+ */
+export declare function replaceFileEntries(db: DatabaseSync, source: string, entries: ReadonlyArray<Omit<KbEntryInput, 'source'>>): number;
+/** 某 source 现有条目的分类（用于重扫时保留用户手动归的类）。 */
+export declare function getFileCategory(db: DatabaseSync, source: string): string | undefined;
+/** 按 rootLabel 汇总文件状态（UI 展示用）。 */
+export declare function summarizeFileStates(db: DatabaseSync): Array<{
+    rootLabel: string;
+    total: number;
+    ok: number;
+    error: number;
+    skipped: number;
+    chunks: number;
+}>;
+/** 列出解析失败/跳过的文件（UI 展示原因）。 */
+export declare function listProblemFiles(db: DatabaseSync, limit?: number): KbFileRow[];
 //# sourceMappingURL=kb.d.ts.map

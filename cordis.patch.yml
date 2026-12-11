@@ -1,6 +1,7 @@
 # dsh-knowledge-base bundle patch — `dsh plugin add` 后自动应用（一行命令即激活全部）。
 - insert:
-    # host 工具：kb_query / kb_import / kb_list / kb_update / kb_delete（任意 profile）
+    # host 工具：kb_query / kb_import / kb_list / kb_update / kb_delete
+    #           / kb_folder_sync / kb_folder_status（任意 profile）
     - id: knowledge-base
       name: 'dsh-knowledge-base'
       config:
@@ -8,9 +9,36 @@
         # 未指定分类的条目归入"未分类"。
         categories: []
 
+        # 监控目录：把整个文件夹接进知识库，插件自动扫描并随文件变化同步。
+        # 留空则只支持用 kb_import / Web 界面上传单个文件。
+        #
+        # 分类映射规则：子目录 = 分类，根目录下的文件归入以文件夹名命名的分类。
+        #   <path>/待办.md            → 分类「我的文档」（= label 或目录名）
+        #   <path>/工作/周报.docx      → 分类「工作」
+        #   <path>/工作/2024/Q1.xlsx   → 分类「工作」（categoryDepth=1）
+        folders: []
+        # 示例：
+        # folders:
+        #   - path: D:\我的文档
+        #     label: 我的文档          # 可选，默认取目录名
+        #     categoryDepth: 1         # 可选，子目录取前几级拼成分类，默认 1
+        #     recursive: true          # 可选，是否递归子目录，默认 true
+        #     ignore: ['临时']         # 可选，追加忽略项（默认已忽略 .git/node_modules/~$ 等）
+
+        # 同步行为。
+        sync:
+          watch: true               # fs.watch 实时监听（Windows 递归监听原生支持）
+          rescanMinutes: 30         # 定时全量兜底重扫（分钟，0 = 关闭）
+          maxFileMB: 50             # 单文件大小上限
+          maxFiles: 5000            # 单次扫描文件数上限
+          pythonPath: ''            # Python 解释器路径，留空自动探测
+
     # Web 端点：/api/kb/* 与「知识库」管理 UI（仅 web 组合挂载；无 webServer 的组合自动禁用）
     - id: knowledge-base-web
       name: 'dsh-knowledge-base/web'
       disabled: !!js ctx.get('webServer') === undefined
       config:
         categories: []
+        # 与 host 行保持一致：UI 用它展示监控目录并支持手动重扫。
+        folders: []
+        sync: {}
