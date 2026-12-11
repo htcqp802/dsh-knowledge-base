@@ -1,6 +1,6 @@
 {
   "name": "dsh-knowledge-base",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "A general-purpose knowledge base plugin for DeepSeek Harness (DSH): watch whole folders and auto-sync documents (md/txt/json/yml/csv/docx/xlsx/doc/xls/pdf), organize them in folders, and search with FTS5. 通用知识库插件：文件夹自动同步、全格式文档导入、目录化管理、全文检索、管理 UI。",
   "keywords": [
@@ -82,7 +82,8 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --project tsconfig.json --noEmit",
     "bundle": "node scripts/build.mjs --bundle-only",
-    "watch": "node scripts/build.mjs --watch"
+    "watch": "node scripts/build.mjs --watch",
+    "test": "node scripts/test.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",

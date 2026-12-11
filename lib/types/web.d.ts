@@ -10,9 +10,16 @@
  *   POST /api/kb/move-file       文件移动（改分类）
  *   POST /api/kb/rename-file     文件重命名
  *   POST /api/kb/create-category 新建目录（持久化自定义分类）
- *   POST /api/kb/delete-category 删除空目录
+ *   POST /api/kb/delete-category 删除目录（空目录直接删；非空需 force）
  *   GET  /api/kb/folders         监控目录与文件同步状态（只读）
  *   POST /api/kb/folder-rescan   手动触发监控目录同步
+ *   GET  /api/kb/settings        读取生效配置 + 默认值 + 健康概览
+ *   POST /api/kb/settings        保存配置（含可选数据库路径迁移）
+ *   POST /api/kb/maintenance     维护动作（重建 FTS / 健康检查）
+ *
+ * 使用模式（见 config.ts）：
+ *   - upload（默认）：用户自管内容，所有写端点可用。
+ *   - mirror：内容严格映射磁盘、只读；所有写端点返回 409。
  *
  * 注意：本行**不实例化扫描器**。扫描/监听只在 host 工具行（./index.ts）进行，
  * 这里只读 kb_file 表来展示状态，避免两个插件行并发写同一个 SQLite。

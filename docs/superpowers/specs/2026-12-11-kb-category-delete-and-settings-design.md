@@ -166,6 +166,27 @@ $DSH_HOME/knowledge-base/config.json         ← 用户层：设置面板写，�
 - 不存在 → 用 Config 的值，并写入 `config.json` 作为初始快照；
 - 写入只动 `config.json`，不直接改 profile patch。
 
+### 4.2 文件层优先带来的副作用（已实测，必须告知用户）
+
+首次启动会把 Config 的 `folders` / `sync` 播撒进 `config.json`。**此后修改 `cordis.patch.yml` 里的 `folders` 不再生效**，因为文件层优先。
+
+实测确认（13 项断言）：
+
+- 首次启动：Config 的 `folders: [{path: 'D:/我的文档'}]` 被写入 `config.json` ✓
+- 之后改 YAML 为 `D:/别的目录` → 生效值仍是 `D:/我的文档` ✓（文件层优先）
+- 通过设置面板改 `folders` → 立即生效 ✓
+- 删除 `config.json` → 回到 Config 的值 ✓
+
+这对用户的影响与应对：
+
+| 用户想做的事 | 正确做法 |
+|---|---|
+| 首次配置监控目录 | YAML 或设置面板都行 |
+| 之后改监控目录 | **走设置面板**（改 YAML 无效，除非删 config.json） |
+| 想把配置完全交回 YAML 管理 | 删除 `$DSH_HOME/knowledge-base/config.json`，重启 |
+
+设置面板的「监控目录」区会显示说明；`cordis.patch.yml` 的注释里也标注了「实际生效值以 config.json 为准（若存在）」。
+
 ### 3.2 为什么不直接改 profile patch
 
 DSH 提供 `ctx.get('configEditor')` 可改自身配置行，但：

@@ -2,10 +2,12 @@
 # 验证 host 工具（kb_query / kb_import / kb_list / kb_update / kb_delete
 #              / kb_folder_sync / kb_folder_status）。
 #
-# 用法：先运行 `node scripts/link-official-deps.mjs` 链接官方 @deepseek-ai 包，
-# 并把本插件目录链接进目标 profile 的 node_modules（或用 `dsh plugin add` 安装），
-# 然后（在装有 dsh 的官方 checkout 下）：
-#   DSH_HOME=$PWD/.dsh-home DSH_TELEMETRY_DISABLED=1 \
+# 注意：扫描器只在「映射模式」下启动。本 overlay 配了 folders，所以要观察自动
+# 同步，需在 $DSH_HOME/knowledge-base/config.json 里把 mode 设为 mirror。
+# 默认的上传模式不会扫描这些目录（可用 kb_import 单文件导入验证工具链路）。
+#
+# 用法：
+#   DSH_HOME=$PWD/.test-workspace/.dsh-home DSH_TELEMETRY_DISABLED=1 \
 #     dsh --profile headless --patch ./dev-headless.cordis.yml \
 #     "用 kb_import 导入 /tmp/测试.md，然后 kb_query 检索 '关键词'"
 
@@ -15,7 +17,7 @@
       config:
         # 默认不预置分类（通用插件）；按需在 UI 中新建目录，或在此配置。
         categories: []
-        # 监控目录：headless 验证时可用 kb_folder_sync 手动触发。
+        # 监控目录：仅映射模式生效；headless 验证时可用 kb_folder_sync 手动触发。
         folders:
           - path: ./.test-workspace/sync-tree
             label: 测试文档

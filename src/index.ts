@@ -32,6 +32,7 @@ import { parseDocument, suggestCategory } from './parse.ts'
 import { normalizeFolders, normalizeSync, type RawFolderConfig, type RawSyncConfig } from './folders.ts'
 import { FolderScanner, pythonAvailable } from './scanner.ts'
 import { detectPython } from './office.ts'
+import { getSettings, type KbSettings } from './config.ts'
 
 export const name = 'dsh-knowledge-base'
 
@@ -65,19 +66,29 @@ export const Config: Schema<Config> = Schema.object({
 export const inject = ['tools']
 
 export function apply(ctx: Context, config: Config): (() => void) | void {
-  const db = openKb()
+  // 基础层来自 cordis Config（管理员入口）；用户层 config.json 优先（见 config.ts）。
+  const baseline: Partial<KbSettings> = {
+    folders: config.folders as unknown as KbSettings['folders'],
+    sync: config.sync as unknown as KbSettings['sync'],
+  }
+  const settings = getSettings(baseline)
+  const db = openKb({ dbPath: settings.dbPath })
 
   // 目录配置以插件配置所在目录为基准解析相对路径。
-  const folders = normalizeFolders(config.folders, process.cwd())
-  const syncSpec = normalizeSync(config.sync)
-  const scanner = new FolderScanner({
-    db,
-    folders,
-    sync: syncSpec,
-    logger: (message) => console.log(`[knowledge-base] ${message}`),
-  })
-  // 启动后台同步（首轮扫描异步，不阻塞 DSH 启动）。
-  scanner.start()
+  const folders = normalizeFolders(settings.folders as unknown as RawFolderConfig[], process.cwd())
+  const syncSpec = normalizeSync(settings.sync as unknown as RawSyncConfig)
+
+  // 只有映射模式才启动扫描器：上传模式的语义是「用户自管内容」，
+  // 让它去监听磁盘目录会与「内容可自由编辑」冲突（删了又被扫回来）。
+  const scanner = settings.mode === 'mirror'
+    ? new FolderScanner({
+        db,
+        folders,
+        sync: syncSpec,
+        logger: (message) => console.log(`[knowledge-base] ${message}`),
+      })
+    : undefined
+  scanner?.start()
 
   ctx.tools.register(defineTool({
     name: 'kb_query',
@@ -97,7 +108,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args: KbSearchArgs) {
-      const rows = searchKb(db, args)
+      const rows = searchKb(db, { ...args, limit: settings.searchLimit })
       if (rows.length === 0) {
         return JSON.stringify({ matched: 0, hint: `知识库中未找到与 "${args.query}" 相关的内容` })
       }
@@ -142,9 +153,20 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args: { path: string; category?: string; tags?: string[] }) {
-      const parsed = await parseDocument(args.path, { pythonPath: syncSpec.pythonPath })
+      if (settings.mode === 'mirror') {
+        return JSON.stringify({
+          error: '映射模式下内容只读，不支持导入',
+          hint: '该模式的知识库严格映射磁盘目录：把文件放进已配置的目录即可自动同步，或切换到上传模式后再导入',
+          mode: settings.mode,
+        })
+      }
+      const parsed = await parseDocument(args.path, {
+        pythonPath: syncSpec.pythonPath,
+        chunkMax: settings.chunkMax,
+        minChunk: settings.minChunk,
+      })
       const suggested = args.category ?? suggestCategory(args.path, parsed.chunks[0]?.payload ?? '', config.categories)
-      const category = suggested ?? defaultCategory(config.categories)
+      const category = suggested ?? settings.defaultCategory
       const tags = args.tags ?? []
       const ids: number[] = []
       for (const chunk of parsed.chunks) {
@@ -181,7 +203,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args: { category?: string }) {
-      const rows = listEntries(db, args.category)
+      const rows = listEntries(db, args.category, settings.listLimit)
       return JSON.stringify({
         matched: rows.length,
         category: args.category ?? 'all',
@@ -206,6 +228,13 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args: { id: number; category: string; tags?: string[] }) {
+      if (settings.mode === 'mirror') {
+        return JSON.stringify({
+          error: '映射模式下内容只读，不支持修改条目',
+          hint: '该模式的分类由磁盘目录结构推导，请调整目录后再同步',
+          mode: settings.mode,
+        })
+      }
       updateEntry(db, args.id, args.category, args.tags)
       return JSON.stringify({ updated: args.id, category: args.category })
     },
@@ -222,6 +251,13 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args: { id: number }) {
+      if (settings.mode === 'mirror') {
+        return JSON.stringify({
+          error: '映射模式下内容只读，不支持删除条目',
+          hint: '该模式的知识库严格映射磁盘目录：删除磁盘文件后会自动从知识库移除',
+          mode: settings.mode,
+        })
+      }
       deleteEntry(db, args.id)
       return JSON.stringify({ deleted: args.id })
     },
@@ -244,10 +280,17 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args: { folder?: string }) {
+      if (settings.mode !== 'mirror') {
+        return JSON.stringify({
+          mode: settings.mode,
+          note: '当前为上传模式：内容由你上传与维护，未启用磁盘目录同步',
+          hint: '需要让知识库严格跟随某个文件夹时，请在设置里把使用模式切换为「映射模式」（需重启）',
+        })
+      }
       if (folders.length === 0) {
         return JSON.stringify({
           error: '未配置监控目录',
-          hint: '请在 profile 的 cordis.patch.yml 中为 knowledge-base 行添加 config.folders（形如 [{ path: "D:/我的文档" }]），然后重启 DSH',
+          hint: '映射模式需要在设置面板的「监控目录」里添加目录，或在 profile 的 cordis.patch.yml 中为 knowledge-base 行添加 config.folders，然后重启 DSH',
         })
       }
       const target = (args.folder ?? '').trim()
@@ -266,6 +309,9 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
             sync: syncSpec,
             logger: (message) => console.log(`[knowledge-base] ${message}`),
           })
+      if (scoped === undefined) {
+        return JSON.stringify({ error: '扫描器未启动（当前非映射模式）', mode: settings.mode })
+      }
       try {
         const summary = await scoped.syncAll({ reason: '手动同步' })
         return JSON.stringify({
@@ -318,6 +364,10 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
       }
       const states = listFileStates(db)
       return JSON.stringify({
+        mode: settings.mode,
+        modeNote: settings.mode === 'mirror'
+          ? '映射模式：知识库严格映射磁盘目录，内容只读'
+          : '上传模式：内容由你上传与维护，未启用磁盘目录同步',
         folders: folders.map((folder) => {
           const scoped = states.filter((row) => row.rootLabel === folder.label)
           return {
@@ -358,7 +408,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
 
   // cordis dispose 钩子：先停扫描器（释放监听与定时器），再关闭数据库。
   return (): void => {
-    scanner.stop()
+    scanner?.stop()
     db.close()
   }
 }
@@ -370,9 +420,4 @@ function safeJson(text: string): unknown {
   } catch {
     return text
   }
-}
-
-/** 未命中启发式时的兜底分类：归入中性的"未分类"，由用户后续手动归类。 */
-function defaultCategory(_categories: readonly string[]): string {
-  return '未分类'
 }

@@ -25,12 +25,30 @@ export interface ParsedDocument {
 /** 解析选项（透传给 Office 解析层）。 */
 export interface ParseOptions extends OfficeParseOptions {
 }
+/** 切块选项（来自共享配置；未提供时用默认值）。 */
+export interface ChunkOptions {
+    /** 单块最大字符数（超出硬切）。 */
+    chunkMax?: number;
+    /** 最小块字符数（小于它的相邻块会被合并）。 */
+    minChunk?: number;
+}
 /** 读取文件文本。不支持的格式抛出带指引的错误。 */
 export declare function readTextFile(filePath: string, options?: ParseOptions): Promise<string>;
-/** 按标题/段落切块。块上限约 2000 字符，超限硬切。 */
-export declare function chunkText(text: string, sourceName: string): Chunk[];
-/** 解析并切块一个文件。 */
-export declare function parseDocument(filePath: string, options?: ParseOptions): Promise<ParsedDocument>;
+/**
+ * 按标题/段落切块。
+ *
+ * @param text       文档全文。
+ * @param sourceName 来源文件名（用于生成条目名前缀）。
+ * @param options    切块参数（来自共享配置，未提供则用默认 2000 / 600）。
+ */
+export declare function chunkText(text: string, sourceName: string, options?: ChunkOptions): Chunk[];
+/**
+ * 解析并切块一个文件。
+ *
+ * @param filePath 文件路径。
+ * @param options  解析选项（含 Office 相关的 pythonPath）与切块参数。
+ */
+export declare function parseDocument(filePath: string, options?: ParseOptions & ChunkOptions): Promise<ParsedDocument>;
 /**
  * 启发式建议分类：把文件名与首段文本与类别名/类别关键词做匹配，
  * 命中第一个即返回；未命中返回空（由用户/AI 决定）。

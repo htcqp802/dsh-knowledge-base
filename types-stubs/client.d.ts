@@ -31,6 +31,17 @@ declare module '@deepseek-ai/dsh-client-locale/client' {
   // 模块增强载体：真实包在此合并 ctx.locale 的类型。
 }
 
+/**
+ * 设置域的类型载体。
+ *
+ * `settings.section` 等设置槽位由 ui-settings 声明；本插件只在 `settings.section`
+ * 里注册一页，槽位注册的选项类型由 ui-slots 的宽松签名覆盖，因此这里只需
+ * 一个空的模块声明让 `import type` 生效即可——**不引入任何运行时依赖**。
+ */
+declare module '@deepseek-ai/dsh-client-ui-settings/client' {
+  // 模块增强载体：真实包在此声明 settings.section 等 SlotMap 条目。
+}
+
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   /** 本地化命名空间 → 键集合的映射，由各插件通过模块增强补充。 */
   export interface LocaleNamespaceMap {

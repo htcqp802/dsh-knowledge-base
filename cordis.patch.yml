@@ -1,4 +1,14 @@
 # dsh-knowledge-base bundle patch — `dsh plugin add` 后自动应用（一行命令即激活全部）。
+#
+# 使用模式（mode）说明：
+#   upload（默认）：自己上传文件、自己管理目录与内容，内容可自由编辑；
+#                   不启动磁盘扫描，folders / sync 不生效。
+#   mirror         ：知识库严格映射你指定的文件夹，内容只读（界面不提供编辑入口），
+#                   由 folders + sync 自动扫描同步；改内容请直接改磁盘文件。
+#
+# mode / folders / sync / dbPath 改动需重启 DSH 生效。
+# 这些值也可在 DSH 设置 →「知识库」里修改（写入 $DSH_HOME/knowledge-base/config.json，
+# 该文件优先于下面的 config）。
 - insert:
     # host 工具：kb_query / kb_import / kb_list / kb_update / kb_delete
     #           / kb_folder_sync / kb_folder_status（任意 profile）
@@ -6,16 +16,17 @@
       name: 'dsh-knowledge-base'
       config:
         # 分类体系：默认不预置任何分类（通用插件，按需在配置或 UI 中创建）。
-        # 未指定分类的条目归入"未分类"。
+        # 未指定分类的条目归入配置的兜底分类（默认「未分类」）。
         categories: []
 
-        # 监控目录：把整个文件夹接进知识库，插件自动扫描并随文件变化同步。
+        # 监控目录：仅镜像模式（mode: mirror）生效。
+        # 把整个文件夹接进知识库，插件自动扫描并随文件变化同步。
         # 留空则只支持用 kb_import / Web 界面上传单个文件。
         #
         # 分类映射规则：子目录 = 分类，根目录下的文件归入以文件夹名命名的分类。
-        #   <path>/待办.md            → 分类「我的文档」（= label 或目录名）
-        #   <path>/工作/周报.docx      → 分类「工作」
-        #   <path>/工作/2024/Q1.xlsx   → 分类「工作」（categoryDepth=1）
+        #   <path>/待办.md             → 分类「我的文档」（= label 或目录名）
+        #   <path>/工作/周报.docx       → 分类「工作」
+        #   <path>/工作/2024/Q1.xlsx    → 分类「工作」（categoryDepth=1）
         folders: []
         # 示例：
         # folders:
@@ -25,7 +36,7 @@
         #     recursive: true          # 可选，是否递归子目录，默认 true
         #     ignore: ['临时']         # 可选，追加忽略项（默认已忽略 .git/node_modules/~$ 等）
 
-        # 同步行为。
+        # 同步行为：仅镜像模式生效。
         sync:
           watch: true               # fs.watch 实时监听（Windows 递归监听原生支持）
           rescanMinutes: 30         # 定时全量兜底重扫（分钟，0 = 关闭）
@@ -33,12 +44,14 @@
           maxFiles: 5000            # 单次扫描文件数上限
           pythonPath: ''            # Python 解释器路径，留空自动探测
 
-    # Web 端点：/api/kb/* 与「知识库」管理 UI（仅 web 组合挂载；无 webServer 的组合自动禁用）
+    # Web 端点：/api/kb/*（含设置面板用的 /api/kb/settings、/api/kb/maintenance）
+    # 与「知识库」管理 UI（仅 web 组合挂载；无 webServer 的组合自动禁用）
     - id: knowledge-base-web
       name: 'dsh-knowledge-base/web'
       disabled: !!js ctx.get('webServer') === undefined
       config:
         categories: []
         # 与 host 行保持一致：UI 用它展示监控目录并支持手动重扫。
+        # 实际生效值以 $DSH_HOME/knowledge-base/config.json 为准（若存在）。
         folders: []
         sync: {}

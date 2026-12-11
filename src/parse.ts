@@ -37,10 +37,18 @@ export interface ParsedDocument {
 /** 解析选项（透传给 Office 解析层）。 */
 export interface ParseOptions extends OfficeParseOptions {}
 
-/** 单块最大长度（超出按此硬切）。 */
-const CHUNK_MAX = 2000
-/** 最小块长度：小于它的相邻块会被合并，减少碎片。 */
-const MIN_CHUNK = 600
+/** 切块选项（来自共享配置；未提供时用默认值）。 */
+export interface ChunkOptions {
+  /** 单块最大字符数（超出硬切）。 */
+  chunkMax?: number
+  /** 最小块字符数（小于它的相邻块会被合并）。 */
+  minChunk?: number
+}
+
+/** 默认单块最大长度。 */
+const DEFAULT_CHUNK_MAX = 2000
+/** 默认最小块长度：小于它的相邻块会被合并，减少碎片。 */
+const DEFAULT_MIN_CHUNK = 600
 
 /** 读取文件文本。不支持的格式抛出带指引的错误。 */
 export async function readTextFile(filePath: string, options: ParseOptions = {}): Promise<string> {
@@ -133,8 +141,16 @@ async function extractPdfWithPdfjs(filePath: string): Promise<string> {
   }
 }
 
-/** 按标题/段落切块。块上限约 2000 字符，超限硬切。 */
-export function chunkText(text: string, sourceName: string): Chunk[] {
+/**
+ * 按标题/段落切块。
+ *
+ * @param text       文档全文。
+ * @param sourceName 来源文件名（用于生成条目名前缀）。
+ * @param options    切块参数（来自共享配置，未提供则用默认 2000 / 600）。
+ */
+export function chunkText(text: string, sourceName: string, options: ChunkOptions = {}): Chunk[] {
+  const chunkMax = resolveChunkMax(options.chunkMax)
+  const minChunk = resolveMinChunk(options.minChunk, chunkMax)
   const lines = text.split(/\r?\n/)
   const chunks: Chunk[] = []
   let current: string[] = []
@@ -163,27 +179,106 @@ export function chunkText(text: string, sourceName: string): Chunk[] {
       continue
     }
     current.push(line)
-    if (current.join('\n').length >= CHUNK_MAX) flush()
+    if (current.join('\n').length >= chunkMax) flush()
   }
   flush()
 
+  // 超长单行的兜底硬切：上面只在「行边界」判断长度，若某一行自身就超过 chunkMax
+  // （典型是 CSV 长行、压缩成一行的 JSON、无换行的长文档），它会被整体塞进一个
+  // 超大块。这里按字符把它切开，保证任何块都不超过 chunkMax。
+  const normalized = splitOversizeChunks(chunks, chunkMax)
+
   // 空文件兜底：给一条占位条目，避免知识库吞掉文件却无内容可查。
-  if (chunks.length === 0) {
-    chunks.push({ name: sourceName, summary: '(文件无有效文本内容)', payload: text.slice(0, 2000) })
+  if (normalized.length === 0) {
+    normalized.push({ name: sourceName, summary: '(文件无有效文本内容)', payload: text.slice(0, chunkMax) })
   }
-  return mergeSmallChunks(chunks, sourceName)
+  return mergeSmallChunks(normalized, sourceName, chunkMax, minChunk)
+}
+
+/**
+ * 把超过 chunkMax 的块按字符硬切。
+ * 尽量在换行或句子边界处切，避免把词语截断；找不到边界才纯按长度切。
+ *
+ * 尾块过小（不足 chunkMax 的四分之一）时并入前一块，而不是单独成块——
+ * 否则调小 chunkMax 后会产生大量十几字的碎片条目，反而降低检索质量。
+ */
+function splitOversizeChunks(chunks: Chunk[], chunkMax: number): Chunk[] {
+  const out: Chunk[] = []
+  for (const chunk of chunks) {
+    if (chunk.payload.length <= chunkMax) {
+      out.push(chunk)
+      continue
+    }
+    const pieces: string[] = []
+    let rest = chunk.payload
+    while (rest.length > chunkMax) {
+      const boundary = findSplitBoundary(rest, chunkMax)
+      pieces.push(rest.slice(0, boundary))
+      rest = rest.slice(boundary)
+    }
+    if (rest !== '') {
+      // 尾块太小就并进前一块（允许略微超限，换取块的可读性）。
+      const tail = rest
+      const lastIndex = pieces.length - 1
+      if (lastIndex >= 0 && tail.trim().length < Math.floor(chunkMax / 4)) {
+        pieces[lastIndex] = `${pieces[lastIndex] ?? ''}${tail}`
+      } else {
+        pieces.push(tail)
+      }
+    }
+    for (let i = 0; i < pieces.length; i++) {
+      out.push(makeSplitChunk(chunk, pieces[i] ?? '', i))
+    }
+  }
+  return out
+}
+
+/** 在 [0, limit] 内找一个尽量自然的切点（换行 > 句号 > 空格 > 硬切）。 */
+function findSplitBoundary(text: string, limit: number): number {
+  const window = text.slice(0, limit)
+  // 优先级从高到低：换行、中文句末标点、空格。各取窗口内最后一个出现位置。
+  const candidates: Array<RegExp> = [/\n/g, /[。！？；!?;]/g, /\s/g]
+  for (const pattern of candidates) {
+    let last = -1
+    for (const match of window.matchAll(pattern)) {
+      const index = match.index ?? -1
+      if (index > 0) last = index + 1
+    }
+    // 不允许切出过小的块（至少一半长度），否则退到下一种边界。
+    if (last >= Math.floor(limit / 2)) return last
+  }
+  return limit
+}
+
+/** 由原块派生一个切片块：名称加「(续N)」区分，摘要按切片重算。 */
+function makeSplitChunk(origin: Chunk, payload: string, part: number): Chunk {
+  const body = payload.trim() === '' ? payload : payload.trim()
+  if (part === 0) {
+    return {
+      name: origin.name,
+      summary: body.slice(0, 120).replace(/\s+/g, ' ').trim(),
+      payload: body,
+    }
+  }
+  return {
+    name: `${origin.name} (续${part})`,
+    summary: body.slice(0, 120).replace(/\s+/g, ' ').trim(),
+    payload: body,
+  }
 }
 
 /**
  * 相邻小块合并：标题密集导致的碎片（如每个小标题只有一两行）合并成更完整的块，
- * 减少条目数量、提升检索命中与可读性。块不小于 MIN_CHUNK 为止（末尾不足也并入前一块）。
+ * 减少条目数量、提升检索命中与可读性。块不小于 minChunk 为止（末尾不足也并入前一块）。
+ *
+ * 合并上限用 `chunkMax * 2`：允许一个块在合并后略超上限，但不无限膨胀。
  */
-function mergeSmallChunks(chunks: Chunk[], sourceName: string): Chunk[] {
+function mergeSmallChunks(chunks: Chunk[], sourceName: string, chunkMax: number, minChunk: number): Chunk[] {
   if (chunks.length <= 1) return chunks
   const merged: Chunk[] = []
   for (const chunk of chunks) {
     const last = merged[merged.length - 1]
-    if (last !== undefined && chunk.payload.length < MIN_CHUNK && last.payload.length + chunk.payload.length <= CHUNK_MAX * 2) {
+    if (last !== undefined && chunk.payload.length < minChunk && last.payload.length + chunk.payload.length <= chunkMax * 2) {
       // 并入前一块（保留分隔），并刷新名称/摘要。
       last.payload = `${last.payload}\n\n${chunk.payload}`
       last.summary = last.payload.slice(0, 120).replace(/\s+/g, ' ').trim()
@@ -197,11 +292,28 @@ function mergeSmallChunks(chunks: Chunk[], sourceName: string): Chunk[] {
   return merged
 }
 
-/** 解析并切块一个文件。 */
-export async function parseDocument(filePath: string, options: ParseOptions = {}): Promise<ParsedDocument> {
+/** 切块上限兜底：非法/未提供时用默认值，并保证不小于 1。 */
+function resolveChunkMax(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return DEFAULT_CHUNK_MAX
+  return Math.floor(value)
+}
+
+/** 最小块兜底：不能超过上限（否则所有块都会被合并）。 */
+function resolveMinChunk(value: number | undefined, chunkMax: number): number {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return Math.min(DEFAULT_MIN_CHUNK, chunkMax)
+  return Math.min(Math.floor(value), chunkMax)
+}
+
+/**
+ * 解析并切块一个文件。
+ *
+ * @param filePath 文件路径。
+ * @param options  解析选项（含 Office 相关的 pythonPath）与切块参数。
+ */
+export async function parseDocument(filePath: string, options: ParseOptions & ChunkOptions = {}): Promise<ParsedDocument> {
   const source = basename(filePath)
   const text = await readTextFile(filePath, options)
-  const chunks = chunkText(text, source)
+  const chunks = chunkText(text, source, { chunkMax: options.chunkMax, minChunk: options.minChunk })
   return { source, chunks }
 }
 

@@ -102,6 +102,31 @@ ${code}
   return wrapped.length
 }
 
+/**
+ * 生成类型声明到 lib/types/（只出 .d.ts，不出 .js）。
+ *
+ * package.json 的 `types` 指向 lib/types/index.d.ts，所以这一步必须做，
+ * 否则发布包里是过期声明。emitDeclarationOnly 让 tsc 只吐声明，不产生
+ * 与 esbuild 产物重复的 .js。
+ */
+function emitDeclarations() {
+  const tscBin = join(root, 'node_modules', 'typescript', 'bin', 'tsc')
+  if (!existsSync(tscBin)) {
+    throw new Error('找不到本地 typescript，请先运行 npm install')
+  }
+  const declOut = join(outDir, 'types')
+  // 先清空，避免源码文件删除后残留旧声明。
+  rmSync(declOut, { recursive: true, force: true })
+  console.log('[build] 生成类型声明…')
+  execFileSync(process.execPath, [
+    tscBin,
+    '--project', join(root, 'tsconfig.json'),
+    '--emitDeclarationOnly',
+    '--declaration', '--declarationMap',
+    '--outDir', declOut,
+  ], { stdio: 'inherit', cwd: root })
+}
+
 /** 跑 tsc 类型检查（不产出文件）。 */
 function typecheck() {
   const tscBin = join(root, 'node_modules', 'typescript', 'bin', 'tsc')
@@ -125,7 +150,10 @@ async function main() {
   }
   mkdirSync(outDir, { recursive: true })
 
-  if (!bundleOnly) typecheck()
+  if (!bundleOnly) {
+    typecheck()
+    emitDeclarations()
+  }
 
   if (watchMode) {
     // 监听模式只重建 host 半部（client 半部改动频率低，且需要包装步骤）。
@@ -138,7 +166,7 @@ async function main() {
   await build({ ...hostOptions, entryPoints: [join(root, 'src/index.ts')], outfile: join(outDir, 'index.js') })
   await build({ ...hostOptions, entryPoints: [join(root, 'src/web.ts')], outfile: join(outDir, 'web.js') })
   const clientSize = await buildClient()
-  console.log(`[build] 完成：lib/index.js, lib/web.js, lib/client.js (${clientSize} bytes)`)
+  console.log(`[build] 完成：lib/index.js, lib/web.js, lib/client.js (${clientSize} bytes), lib/types/`)
 }
 
 main().catch((error) => {

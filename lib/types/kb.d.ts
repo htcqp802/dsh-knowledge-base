@@ -1,7 +1,7 @@
 /**
  * dsh-knowledge-base — SQLite 知识库核心（通用）。
  *
- * 数据文件：$DSH_HOME/knowledge-base/kb.sqlite（默认 ~/.dsh/knowledge-base/kb.sqlite）。
+ * 数据文件：默认 $DSH_HOME/knowledge-base/kb.sqlite，可由配置的 dbPath 覆盖。
  *
  * 表结构：
  *   kb(id, category, name, summary, payload, tags, source, updated_at)
@@ -17,9 +17,20 @@
  * 本模块无任何行业绑定数据；示例/行业数据由上层导入。
  */
 import { DatabaseSync } from 'node:sqlite';
+/** 打开数据库时的运行参数（来自共享配置）。 */
+export interface KbRuntimeOptions {
+    /** 数据库文件绝对路径；空/未提供则用默认位置。 */
+    dbPath?: string;
+    /** 列表条数上限。 */
+    listLimit?: number;
+    /** 检索条数上限。 */
+    searchLimit?: number;
+}
 export interface KbSearchArgs {
     query: string;
     category?: string;
+    /** 检索结果条数上限（覆盖打开时的默认值）。 */
+    limit?: number;
 }
 export interface KbRow {
     id: number;
@@ -52,12 +63,20 @@ export interface KbEntryInput {
     tags?: string[];
     source?: string;
 }
-/** 知识库根目录。 */
+/** 知识库根目录（配置、inbox 临时目录、默认数据库所在）。 */
 export declare function kbRoot(): string;
-/** 知识库数据文件绝对路径。 */
-export declare function kbPath(): string;
-/** 打开（必要时创建）知识库，并保证 FTS 索引与数据一致。 */
-export declare function openKb(): DatabaseSync;
+/**
+ * 知识库数据文件绝对路径。
+ *
+ * @param override 配置里的 dbPath；空则用默认位置。
+ */
+export declare function kbPath(override?: string): string;
+/**
+ * 打开（必要时创建）知识库，并保证 FTS 索引与数据一致。
+ *
+ * @param options 来自共享配置的运行参数（dbPath 等）。
+ */
+export declare function openKb(options?: KbRuntimeOptions): DatabaseSync;
 /**
  * 写入一条知识条目（同名同来源 = 覆盖更新）。
  * @returns 条目 id。
@@ -65,8 +84,12 @@ export declare function openKb(): DatabaseSync;
 export declare function upsertEntry(db: DatabaseSync, input: KbEntryInput): number;
 /** 更新条目的分类与标签（同步 FTS：tags 变化）。 */
 export declare function updateEntry(db: DatabaseSync, id: number, category: string, tags?: string[]): void;
-/** 列出条目（可按 category 过滤，按更新时间倒序）。 */
-export declare function listEntries(db: DatabaseSync, category?: string): KbRow[];
+/**
+ * 列出条目（可按 category 过滤，按更新时间倒序）。
+ *
+ * @param limit 返回条数上限（默认取 SETTINGS_DEFAULTS.listLimit）。
+ */
+export declare function listEntries(db: DatabaseSync, category?: string, limit?: number): KbRow[];
 /**
  * 关键词检索：优先 FTS5（trigram，中文 3 字滑窗子串匹配 + BM25 相关度排序）；
  * 查询词不足 3 字符或 FTS 异常/无结果时回退 LIKE 子串匹配。可按 category 过滤。
@@ -96,10 +119,84 @@ export declare function getCustomCategories(db: DatabaseSync): string[];
 export declare function addCategory(db: DatabaseSync, name: string): boolean;
 /** 删除空目录。若目录下有条目返回 false（拒绝删除）。 */
 export declare function removeCategory(db: DatabaseSync, name: string): boolean;
+/** 分类删除（含级联）的三种结果。 */
+export type DeleteCategoryResult = {
+    status: 'deleted';
+    entries: number;
+    files: number;
+    monitoredFiles: number;
+} | {
+    status: 'needs-confirm';
+    entries: number;
+    files: number;
+    monitoredFiles: number;
+} | {
+    status: 'not-found';
+};
+/**
+ * 删除目录（分类）。
+ *
+ * 三态返回而非抛错：调用方无法忽略「需要确认」这一分支。
+ *   - `not-found`      : 该分类既无条目也不在自定义目录列表里。
+ *   - `needs-confirm`  : 目录非空且未给 force，**不删除任何数据**，只返回计数供 UI 二次确认。
+ *   - `deleted`        : 已删除条目、`kb_file` 行，并从自定义目录列表移除。
+ *
+ * @param name  分类名。
+ * @param force 是否确认级联删除。
+ */
+export declare function deleteCategory(db: DatabaseSync, name: string, force: boolean): DeleteCategoryResult;
 /** 分类重命名时，同步更新自定义分类列表中的名字。 */
 export declare function renameCustomCategory(db: DatabaseSync, oldName: string, newName: string): void;
 /** 删除整个文件（该 source 下所有条目）。@returns 删除条目数。 */
 export declare function deleteFile(db: DatabaseSync, source: string): number;
+/**
+ * 全量重建 FTS 索引。
+ *
+ * 与 `syncFts` 的区别：那个只在行数不一致时自动全量回填；本函数是**无条件重建**，
+ * 供设置面板的「重建索引」按钮使用——行数一致但内容损坏（如外部内容表被写坏）
+ * 时，只有无条件重建能修好。
+ *
+ * @returns 重建后的索引行数。
+ */
+export declare function rebuildFts(db: DatabaseSync): number;
+/** 健康检查结果。 */
+export interface KbHealth {
+    /** kb 表条目数。 */
+    entries: number;
+    /** kb_fts 索引行数。 */
+    ftsRows: number;
+    /**
+     * FTS 索引是否健康。
+     *
+     * 注意：不能只比 `COUNT(*)`。kb_fts 是**外部内容表**，对它的 COUNT 会回落到
+     * 统计 `kb` 表行数——即使内部索引被 `delete-all` 清空，计数依然相等。
+     * 因此这里用两个真实探测：
+     *   1. 行数是否一致（能发现数据与索引脱节）；
+     *   2. 抽样 `MATCH` 能否命中（能发现索引被清空但数据还在）。
+     */
+    ftsConsistent: boolean;
+    /** 抽样探测的样本数（0 表示库为空，无从探测）。 */
+    ftsProbeSamples: number;
+    /** kb_file 表行数。 */
+    fileStates: number;
+    /** 状态为 ok 但库中已无条目的 source 数（不一致记录）。 */
+    orphanFileStates: number;
+    /** 分类数。 */
+    categories: number;
+    /** 数据库文件大小（字节）；文件不存在时为 null。 */
+    dbSizeBytes: number | null;
+    /** 当前 journal_mode。 */
+    journalMode: string;
+    /** 数据库文件路径。 */
+    dbPath: string;
+}
+/**
+ * 健康检查：不修改任何数据，只读取一致性与容量信息。
+ *
+ * @param db 已打开的数据库。
+ * @param dbPath 数据库文件路径（用于统计大小）。
+ */
+export declare function checkHealth(db: DatabaseSync, dbPath?: string): KbHealth;
 /**
  * ── 文件同步状态（kb_file）────────────────────────────────────────────────
  * 扫描器用这些函数做增量判断、失败留存与状态展示。

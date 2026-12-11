@@ -65,6 +65,21 @@ interface FoldersPayload {
   sync: { watch: boolean; rescanMinutes: number; maxFileMB: number; maxFiles: number }
   office: { pythonAvailable: boolean; pythonPath: string | null }
   problems: ProblemFile[]
+  mode?: string
+  modeNote?: string
+}
+
+/** 使用模式（/api/kb/settings）。 */
+type KbMode = 'upload' | 'mirror'
+
+/** 删除目录被拒绝时返回的计数（需要二次确认）。 */
+interface DeleteConfirmPayload {
+  error: string
+  needsConfirm?: boolean
+  name?: string
+  entries?: number
+  files?: number
+  monitoredFiles?: number
 }
 
 interface FolderInfo {
@@ -195,6 +210,28 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
   return (await res.json()) as T
 }
 
+/**
+ * POST 并返回状态码 + 响应体，**非 2xx 不抛错**。
+ *
+ * 用于需要读取错误体做分支的场景（如删除目录的 409「需要确认」带计数）。
+ * `postJson` 在非 2xx 时直接抛错，拿不到响应体。
+ */
+async function postJsonExpectAny<T>(url: string, body: unknown): Promise<{ status: number; data: T }> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  let data: T
+  try {
+    data = (await res.json()) as T
+  } catch {
+    // 非 JSON 响应（如网关错误页）也能被调用方处理。
+    data = {} as T
+  }
+  return { status: res.status, data }
+}
+
 async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url)
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -270,9 +307,14 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
   const [folderStatus, setFolderStatus] = useState<FoldersPayload | null>(null)
   const [rescanning, setRescanning] = useState(false)
   const [showProblems, setShowProblems] = useState(false)
+  // 使用模式：upload（默认，内容可编辑）/ mirror（映射磁盘，只读）
+  const [mode, setMode] = useState<KbMode>('upload')
   const fileInput = useRef<HTMLInputElement>(null)
   const editInput = useRef<HTMLInputElement>(null)
   const createInput = useRef<HTMLInputElement>(null)
+
+  /** 映射模式下所有写操作入口都应隐藏/禁用。 */
+  const readOnly = mode === 'mirror'
 
   const refresh = useCallback(async () => {
     try {
@@ -289,14 +331,27 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
     try {
       const data = await getJson<FoldersPayload>('/api/kb/folders')
       setFolderStatus(data)
+      if (data.mode === 'mirror' || data.mode === 'upload') setMode(data.mode)
     } catch (error) {
       // 未配置监控目录或旧版本端点缺失时不打扰用户。
       console.debug('knowledge-base: folders unavailable', error)
     }
   }, [])
 
+  /** 拉取使用模式（/api/kb/settings）。端点缺失时保持默认 upload。 */
+  const refreshMode = useCallback(async () => {
+    try {
+      const data = await getJson<{ settings?: { mode?: string } }>('/api/kb/settings')
+      const value = data.settings?.mode
+      if (value === 'mirror' || value === 'upload') setMode(value)
+    } catch (error) {
+      console.debug('knowledge-base: settings unavailable', error)
+    }
+  }, [])
+
   useEffect(() => { void refresh() }, [refresh])
   useEffect(() => { void refreshFolders() }, [refreshFolders])
+  useEffect(() => { void refreshMode() }, [refreshMode])
 
   /** 手动触发一次重扫（全量）。 */
   const rescanFolders = useCallback(async () => {
@@ -347,11 +402,46 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
     }
   }, [refresh])
 
-  /** 删除空目录。 */
+  /**
+   * 删除目录（支持级联）。
+   *
+   * 两阶段：先不带 force 请求，端点返回 409 + 真实计数；用户确认后带 force 重发。
+   * 计数来自后端，不由前端估算——前端估算会与实际删除量不符。
+   */
   const deleteCategory = useCallback(async (name: string) => {
-    if (!window.confirm(`删除目录「${name}」？仅空目录可删除。`)) return
     try {
-      await postJson('/api/kb/delete-category', { name })
+      const first = await postJsonExpectAny<DeleteConfirmPayload>('/api/kb/delete-category', { name })
+      if (first.status === 200) {
+        // 空目录，直接删掉了。
+        await refresh()
+        return
+      }
+      if (first.status === 404) {
+        window.alert(`目录「${name}」不存在（可能已被删除）`)
+        await refresh()
+        return
+      }
+      if (first.status !== 409 || first.data.needsConfirm !== true) {
+        window.alert(`删除失败：${first.data.error ?? `HTTP ${first.status}`}`)
+        return
+      }
+      const entries = first.data.entries ?? 0
+      const files = first.data.files ?? 0
+      const monitored = first.data.monitoredFiles ?? 0
+      const extra = monitored > 0
+        ? `\n\n其中 ${monitored} 个文件来自监控目录。`
+        : ''
+      const ok = window.confirm(
+        `删除目录「${name}」？\n\n将同时删除 ${files} 个文件、${entries} 个条目，此操作不可恢复。${extra}`,
+      )
+      if (!ok) return
+      const second = await postJsonExpectAny<{ error?: string }>(
+        '/api/kb/delete-category', { name, force: true },
+      )
+      if (second.status !== 200) {
+        window.alert(`删除失败：${second.data.error ?? `HTTP ${second.status}`}`)
+        return
+      }
       await refresh()
     } catch (error) {
       window.alert(`删除失败：${error instanceof Error ? error.message : String(error)}`)
@@ -555,21 +645,47 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
       }}
     >
       <style>{panelCss}</style>
+
+      {/* 映射模式横幅：内容只读，说明为什么没有编辑入口 */}
+      {readOnly && (
+        <div style={{
+          ...card, marginBottom: 14,
+          background: 'var(--dsw-alias-state-warning-tertiary)',
+          border: '.5px solid var(--dsw-alias-state-warning-primary)',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+            <span style={{ fontSize: 16 }}>🔒</span>
+            <span style={{ fontWeight: 600, color: 'var(--dsw-alias-state-warning-primary)' }}>
+              映射模式 · 只读
+            </span>
+          </div>
+          <p style={{ ...sub, margin: '6px 0 0', color: 'var(--dsw-alias-label-secondary)' }}>
+            知识库严格映射你配置的磁盘文件夹，内容由磁盘决定。
+            要增删改内容，请直接修改磁盘文件，然后点「立即同步」（或等自动同步）。
+            如需自己管理内容，请在设置里切换为「上传模式」。
+          </p>
+        </div>
+      )}
+
       <div style={{ ...card, marginBottom: 14 }}>
         <h3 style={heading}>知识库</h3>
         <p style={sub}>
           支持 md / txt / json / yml / csv / docx / xlsx / doc / xls / pdf，无大小限制；
-          文件按章节切块，同名重导 = 覆盖更新。整个文件夹可在插件配置的 folders 中接入自动同步。
+          文件按章节切块，同名重导 = 覆盖更新。
+          {readOnly ? '当前为映射模式，内容由磁盘目录同步而来。' : '整个文件夹可在设置里接入自动同步。'}
         </p>
 
+        {/* 上传区：映射模式下禁用（不接受上传，内容只来自磁盘） */}
         <div
-          style={dropZone}
-          onClick={() => fileInput.current?.click()}
+          style={readOnly ? { ...dropZone, cursor: 'not-allowed', opacity: .55 } : dropZone}
+          onClick={() => { if (!readOnly) fileInput.current?.click() }}
+          title={readOnly ? '映射模式下内容来自磁盘，不支持上传' : undefined}
         >
-          {importing ? importingLabel : '点击选择文件（可多选）'}
+          {importing ? importingLabel : (readOnly ? '映射模式：内容来自磁盘，不支持上传' : '点击选择文件（可多选）')}
         </div>
         <input
           ref={fileInput} type="file" multiple style={{ display: 'none' }}
+          disabled={readOnly}
           onChange={(e) => {
             const files = Array.from(e.target.files ?? [])
             if (files.length > 0) void importFiles(files)
@@ -583,16 +699,18 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
           </div>
         )}
 
-        {/* AI 整理入口 */}
-        <div style={{ display: 'flex', gap: 8, marginTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)', paddingTop: 12, alignItems: 'center' }}>
-          <button style={primaryButton} onClick={() => void runClassify()} disabled={classifying}>
-            {classifying ? 'AI 分析中…' : '🤖 AI 整理'}
-          </button>
-          <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>对未分类文件自动建议分类 / 文件名 / 标签，确认后应用</span>
-        </div>
+        {/* AI 整理入口（映射模式下隐藏：建议的前提是内容可改） */}
+        {!readOnly && (
+          <div style={{ display: 'flex', gap: 8, marginTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)', paddingTop: 12, alignItems: 'center' }}>
+            <button style={primaryButton} onClick={() => void runClassify()} disabled={classifying}>
+              {classifying ? 'AI 分析中…' : '🤖 AI 整理'}
+            </button>
+            <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>对未分类文件自动建议分类 / 文件名 / 标签，确认后应用</span>
+          </div>
+        )}
       </div>
 
-      {/* 监控目录同步状态（仅在配置了 config.folders 时出现） */}
+      {/* 监控目录同步状态（仅在配置了 folders 时出现） */}
       {folderStatus !== null && folderStatus.folders.length > 0 && (
         <div style={{ ...card, marginBottom: 14 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
@@ -603,13 +721,15 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
               {' · '}
               {folderStatus.office.pythonAvailable ? 'Office 走 Python 解析' : 'Office 走内置解析'}
             </span>
-            <button
-              style={{ ...smallBtn, marginLeft: 'auto' }}
-              onClick={() => void rescanFolders()}
-              disabled={rescanning}
-            >
-              {rescanning ? '同步中…' : '↻ 立即同步'}
-            </button>
+            {mode === 'mirror' && (
+              <button
+                style={{ ...smallBtn, marginLeft: 'auto' }}
+                onClick={() => void rescanFolders()}
+                disabled={rescanning}
+              >
+                {rescanning ? '同步中…' : '↻ 立即同步'}
+              </button>
+            )}
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             {folderStatus.folders.map((folder) => (
@@ -694,8 +814,8 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
         </div>
       )}
 
-      {/* AI 建议面板 */}
-      {suggestions !== null && (
+      {/* AI 建议面板（映射模式下不渲染：建议的前提是内容可改） */}
+      {suggestions !== null && !readOnly && (
         <div style={{ ...card, border: '.5px solid var(--dsw-alias-state-business-primary)', background: 'var(--dsw-alias-state-business-tertiary)', marginBottom: 14 }}>
               <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>
                 🤖 AI 建议（只建议，不改动；勾选后点"应用"）
@@ -764,7 +884,7 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
               {breadcrumbs.map((c, i) => (
                 <span key={i} style={c.current ? crumbCurrent : crumb} onClick={c.onClick}>{c.label}</span>
               ))}
-              {view.kind === 'category' && (
+              {view.kind === 'category' && !readOnly && (
                 <button
                   style={{ ...smallBtn, marginLeft: 'auto' }}
                   onClick={() => setEditing({ kind: 'category', value: view.category })}
@@ -774,8 +894,8 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
               )}
             </div>
 
-            {/* 编辑框（面包屑下显示） */}
-            {editing !== null && (
+            {/* 编辑框（面包屑下显示，映射模式不可用） */}
+            {editing !== null && !readOnly && (
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '0 0 10px' }}>
                 <input
                   ref={editInput} style={renameInput}
@@ -794,29 +914,33 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
             {/* 根视图：分类目录（列表样式：图标 + 目录名，含空目录） */}
             {isRoot && (
               <>
-                {/* 新建目录：按钮 + 内联输入框 */}
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '0 0 10px' }}>
-                  {creatingCategory ? (
-                    <>
-                      <input
-                        ref={createInput}
-                        style={renameInput}
-                        placeholder="输入新目录名称，回车创建"
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') void createCategory((e.target as HTMLInputElement).value)
-                          if (e.key === 'Escape') setCreatingCategory(false)
-                        }}
-                        onBlur={(e) => void createCategory(e.target.value)}
-                      />
-                      <button style={primaryBtn} onClick={(e) => void createCategory((e.target as HTMLButtonElement).previousElementSibling as HTMLInputElement ? ((e.target as HTMLButtonElement).previousElementSibling as HTMLInputElement).value : '')}>创建</button>
-                      <button style={smallBtn} onClick={() => setCreatingCategory(false)}>取消</button>
-                    </>
-                  ) : (
-                    <button style={smallBtn} onClick={() => setCreatingCategory(true)}>＋ 新建目录</button>
-                  )}
-                </div>
+                {/* 新建目录：按钮 + 内联输入框（映射模式下分类由目录结构决定，不可新建） */}
+                {!readOnly && (
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '0 0 10px' }}>
+                    {creatingCategory ? (
+                      <>
+                        <input
+                          ref={createInput}
+                          style={renameInput}
+                          placeholder="输入新目录名称，回车创建"
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') void createCategory((e.target as HTMLInputElement).value)
+                            if (e.key === 'Escape') setCreatingCategory(false)
+                          }}
+                          onBlur={(e) => void createCategory(e.target.value)}
+                        />
+                        <button style={primaryBtn} onClick={(e) => void createCategory((e.target as HTMLButtonElement).previousElementSibling as HTMLInputElement ? ((e.target as HTMLButtonElement).previousElementSibling as HTMLInputElement).value : '')}>创建</button>
+                        <button style={smallBtn} onClick={() => setCreatingCategory(false)}>取消</button>
+                      </>
+                    ) : (
+                      <button style={smallBtn} onClick={() => setCreatingCategory(true)}>＋ 新建目录</button>
+                    )}
+                  </div>
+                )}
                 {fullFolders.length === 0
-                  ? <p style={{ ...sub, padding: '8px 0' }}>知识库为空，先导入一个文件，或新建一个目录。</p>
+                  ? <p style={{ ...sub, padding: '8px 0' }}>
+                      {readOnly ? '知识库为空：请检查监控目录是否已配置并同步。' : '知识库为空，先导入一个文件，或新建一个目录。'}
+                    </p>
                   : <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       {fullFolders.map((folder) => (
                         <div
@@ -843,7 +967,8 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                           <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', marginLeft: 4, flexShrink: 0 }}>
                             {folder.files.length > 0 ? `${folder.files.length} 个文件 · ${folder.count} 个条目` : '空目录'}
                           </span>
-                          {hoveredFolder === folder.category && (
+                          {/* 写操作入口：映射模式一律不渲染 */}
+                          {!readOnly && hoveredFolder === folder.category && (
                             <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
                               <button
                                 style={{ ...smallBtn, padding: '1px 8px', fontSize: 12 }}
@@ -852,15 +977,13 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                               >
                                 ✏️ 重命名
                               </button>
-                              {folder.files.length === 0 && (
-                                <button
-                                  style={{ ...smallBtn, padding: '1px 8px', fontSize: 12, color: 'var(--dsw-alias-state-error-primary)', borderColor: 'var(--dsw-alias-state-error-primary)' }}
-                                  onClick={() => void deleteCategory(folder.category)}
-                                  title="删除空目录"
-                                >
-                                  🗑 删除
-                                </button>
-                              )}
+                              <button
+                                style={{ ...smallBtn, padding: '1px 8px', fontSize: 12, color: 'var(--dsw-alias-state-error-primary)', borderColor: 'var(--dsw-alias-state-error-primary)' }}
+                                onClick={() => void deleteCategory(folder.category)}
+                                title={folder.files.length > 0 ? '删除目录（内容会被一并删除）' : '删除空目录'}
+                              >
+                                🗑 删除
+                              </button>
                             </div>
                           )}
                         </div>
@@ -891,21 +1014,26 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                             <span style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--dsw-alias-label-primary)' }}>{file.source}</span>
                             <span style={meta}>{fileChunks.length} 块 · {file.updatedAt}</span>
                             <div style={rowActions} onClick={(e) => e.stopPropagation()}>
-                              {moving?.source === file.source && (
-                                <select
-                                  autoFocus
-                                  style={{ border: '1px solid var(--dsw-alias-border-l3)', background: 'var(--dsw-specific-input-major)', color: 'var(--dsw-alias-label-primary)', borderRadius: 'var(--dsw-radius-sm)', padding: '2px 6px', fontSize: 11.5 }}
-                                  value=""
-                                  onChange={(e) => { if (e.target.value !== '') void moveTo(file.source, e.target.value) }}
-                                  onBlur={() => setMoving(null)}
-                                >
-                                  <option value="" disabled>移动到…</option>
-                                  {categories.filter((c) => c !== view.category).map((c) => <option key={c} value={c}>{c}</option>)}
-                                </select>
+                              {/* 文件级写操作：映射模式下一律不渲染（文件由磁盘决定） */}
+                              {!readOnly && (
+                                <>
+                                  {moving?.source === file.source && (
+                                    <select
+                                      autoFocus
+                                      style={{ border: '1px solid var(--dsw-alias-border-l3)', background: 'var(--dsw-specific-input-major)', color: 'var(--dsw-alias-label-primary)', borderRadius: 'var(--dsw-radius-sm)', padding: '2px 6px', fontSize: 11.5 }}
+                                      value=""
+                                      onChange={(e) => { if (e.target.value !== '') void moveTo(file.source, e.target.value) }}
+                                      onBlur={() => setMoving(null)}
+                                    >
+                                      <option value="" disabled>移动到…</option>
+                                      {categories.filter((c) => c !== view.category).map((c) => <option key={c} value={c}>{c}</option>)}
+                                    </select>
+                                  )}
+                                  <button style={smallBtn} onClick={() => setMoving({ source: file.source })}>移动到…</button>
+                                  <button style={smallBtn} onClick={() => setEditing({ kind: 'file', value: file.source })}>✏️ 重命名</button>
+                                  <button style={{ ...smallBtn, color: 'var(--dsw-alias-state-error-primary)', borderColor: 'var(--dsw-alias-state-error-primary)' }} onClick={() => void deleteFile(file.source)}>🗑 删除</button>
+                                </>
                               )}
-                              <button style={smallBtn} onClick={() => setMoving({ source: file.source })}>移动到…</button>
-                              <button style={smallBtn} onClick={() => setEditing({ kind: 'file', value: file.source })}>✏️ 重命名</button>
-                              <button style={{ ...smallBtn, color: 'var(--dsw-alias-state-error-primary)', borderColor: 'var(--dsw-alias-state-error-primary)' }} onClick={() => void deleteFile(file.source)}>🗑 删除</button>
                             </div>
                           </div>
                           {/* 文件内容：切块条目直接展示 */}
@@ -924,13 +1052,15 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                                   <span key={tag} style={{ display: 'inline-block', fontSize: 11, color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-markdown-tag)', borderRadius: 999, padding: '1px 8px', flexShrink: 0 }}>{tag}</span>
                                 ))}
                               </div>
-                              <button
-                                style={{ ...smallBtn, color: 'var(--dsw-alias-label-tertiary)', borderColor: 'transparent', fontSize: 13, padding: '1px 6px', flexShrink: 0 }}
-                                title="删除这条内容"
-                                onClick={(e) => { e.stopPropagation(); void deleteEntry(entry.id) }}
-                              >
-                                ✕
-                              </button>
+                              {!readOnly && (
+                                <button
+                                  style={{ ...smallBtn, color: 'var(--dsw-alias-label-tertiary)', borderColor: 'transparent', fontSize: 13, padding: '1px 6px', flexShrink: 0 }}
+                                  title="删除这条内容"
+                                  onClick={(e) => { e.stopPropagation(); void deleteEntry(entry.id) }}
+                                >
+                                  ✕
+                                </button>
+                              )}
                             </div>
                           ))}
                         </div>
