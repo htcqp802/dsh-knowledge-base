@@ -1458,14 +1458,16 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
               <button style={button} onClick={() => { setQuery(''); setSearchResults(null) }}>返回目录</button>
             </div>
             {searchResults.map((entry) => (
-              <div key={entry.id} style={{ ...row, cursor: 'default' }}>
-                <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'baseline', gap: 8 }}>
-                  <span style={{ color: 'var(--dsw-alias-label-primary)', flex: '0 1 auto', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.name}</span>
-                  <span style={{ color: 'var(--dsw-alias-label-tertiary)', fontSize: 11.5, flexShrink: 0 }}>
-                    {entry.category} / {entry.source ?? ''}
-                  </span>
+              <div key={entry.id} style={{ ...row, cursor: 'default', alignItems: 'flex-start' }}>
+                <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0 }}>
+                    <span style={{ color: 'var(--dsw-alias-label-primary)', flex: '0 1 auto', minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.name}</span>
+                    <span style={{ color: 'var(--dsw-alias-label-tertiary)', fontSize: 11.5, flexShrink: 0, whiteSpace: 'nowrap' }}>
+                      {entry.category} / {entry.source ?? ''}
+                    </span>
+                  </div>
+                  <div style={{ color: 'var(--dsw-alias-label-secondary)', fontSize: 12, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.summary}</div>
                 </div>
-                <div style={{ color: 'var(--dsw-alias-label-secondary)', fontSize: 12, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.summary}</div>
               </div>
             ))}
           </>

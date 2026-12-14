@@ -530,6 +530,57 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     },
   })
 
+  // ── 原生目录选择（Electron 对话框）──────────────────────────────────────
+  // 桌面宿主是 Electron，本行就跑在它的主进程里 → 可直接弹系统原生文件夹选择框
+  // （能切盘符、能输入路径、能搜索）。纯 Node 的 dsh web 宿主没有 electron 模块，
+  // 动态 import 失败时返回 native:false，前端自动回落到 /api/kb/browse 模态框。
+  // 注意：对话框打开期间本 HTTP 请求挂起等待，用户操作完才响应（Node 默认
+  // requestTimeout 5 分钟，足够挑选目录）。
+  webServer.register({
+    kind: 'exact',
+    path: '/api/kb/pick-folder',
+    handler: async (req: IncomingMessage, res: ServerResponse) => {
+      try {
+        const url = new URL(req.url ?? '/', 'http://localhost')
+        const defaultPath = url.searchParams.get('path')?.trim() || undefined
+        // 用变量说明符绕过类型解析（项目里没有 electron 的 .d.ts，运行时由宿主提供）。
+        const spec = 'electron'
+        let dialog: {
+          showOpenDialog(...args: unknown[]): Promise<{ canceled: boolean; filePaths: string[] }>
+        } | undefined
+        let browserWindow: { getFocusedWindow(): unknown; getAllWindows(): unknown[] } | undefined
+        try {
+          const electron = await import(spec) as { dialog?: typeof dialog; BrowserWindow?: typeof browserWindow }
+          dialog = electron.dialog
+          browserWindow = electron.BrowserWindow
+        } catch {
+          dialog = undefined
+        }
+        if (dialog?.showOpenDialog === undefined) {
+          return sendJson(res, 200, { native: false })
+        }
+        // 尽量挂到聚焦窗口上（窗口级模态），否则对话框可能落在主窗口后面。
+        const parent = browserWindow?.getFocusedWindow() ?? browserWindow?.getAllWindows()[0]
+        const options = {
+          title: '选择监控目录',
+          buttonLabel: '选择此目录',
+          defaultPath,
+          properties: ['openDirectory', 'createDirectory'],
+        }
+        const result = parent === undefined || parent === null
+          ? await dialog.showOpenDialog(options)
+          : await dialog.showOpenDialog(parent, options)
+        if (result.canceled || result.filePaths.length === 0) {
+          return sendJson(res, 200, { native: true, canceled: true })
+        }
+        return sendJson(res, 200, { native: true, canceled: false, path: result.filePaths[0] })
+      } catch (error) {
+        // 对话框异常不应让设置页卡死：报错也走回落，前端改用模态框。
+        return sendJson(res, 200, { native: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
   /** 列出 Windows 盘符（非 win32 不会用到）。 */
   const browseRoots = async (): Promise<{ path: null; parent: null; children: Array<{ name: string; path: string }>; hasMore: boolean }> => {
     const children: Array<{ name: string; path: string }> = []

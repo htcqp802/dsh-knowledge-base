@@ -35,6 +35,8 @@ const watchMode = args.has('--watch')
 /** 宿主提供的运行时依赖，永远不打进产物。 */
 const HOST_EXTERNALS = [
   '@deepseek-ai/*',
+  // Electron 由桌面宿主进程提供；web.ts 动态 import 它调原生对话框。
+  'electron',
   'pdfjs-dist',
   'pdfjs-dist/*',
   'react',
