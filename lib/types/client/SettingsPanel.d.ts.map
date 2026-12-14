@@ -1,1 +1,1 @@
-{"version":3,"file":"SettingsPanel.d.ts","sourceRoot":"","sources":["../../../src/client/SettingsPanel.tsx"],"names":[],"mappings":"AAAA;;;;;;;;;;;GAWG;AAEH,OAAO,EAAoC,KAAK,SAAS,EAAE,MAAM,OAAO,CAAA;AAwKxE;;;;GAIG;AACH,wBAAgB,aAAa,IAAI,SAAS,CA2hBzC"}
+{"version":3,"file":"SettingsPanel.d.ts","sourceRoot":"","sources":["../../../src/client/SettingsPanel.tsx"],"names":[],"mappings":"AAAA;;;;;;;;;;;GAWG;AAEH,OAAO,EAAoC,KAAK,SAAS,EAAE,MAAM,OAAO,CAAA;AAwKxE;;;;GAIG;AACH,wBAAgB,aAAa,IAAI,SAAS,CA8gBzC"}

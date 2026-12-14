@@ -325,33 +325,20 @@ export function SettingsPanel(): ReactNode {
   }, [])
 
   /**
-   * 选择目录：优先弹宿主原生文件夹对话框（Electron 下可切盘符、输入路径、搜索）；
-   * 宿主非 Electron（/api/kb/pick-folder 返回 native:false）时回落到内置模态浏览器。
-   * 原生对话框里点了取消 → 不再弹回落，避免「取消」被当成「换个选择器」。
+   * 选择目录：直接打开内置浏览弹窗（FolderPicker）。
+   * 内置浏览器自带盘符切换、手输路径直达、面包屑与目录名搜索，
+   * 宿主没有可靠的原生对话框接口，因此不再尝试原生方案。
    */
-  const pickFolder = useCallback(async (index: number, initialPath: string) => {
-    try {
-      const data = await getJson<{ native?: boolean; canceled?: boolean; path?: string }>(
-        `/api/kb/pick-folder?path=${encodeURIComponent(initialPath)}`,
-      )
-      if (data.native === true) {
-        if (data.canceled !== true && data.path !== undefined && data.path !== '') {
-          updateFolder(index, { path: data.path })
-        }
-        return
-      }
-    } catch {
-      // 端点异常同样回落模态浏览器，功能不丢。
-    }
+  const pickFolder = useCallback((index: number) => {
     setPickingIndex(index)
-  }, [updateFolder])
+  }, [])
 
   const addFolder = useCallback(() => {
     // 追加一条空目录后立即打开选择器，定位到这条（索引 = 追加前的长度）。
     const newIndex = draft?.folders.length ?? 0
     setDraft((prev) => (prev === null ? prev : { ...prev, folders: [...prev.folders, { path: '', categoryDepth: 1, recursive: true }] }))
     setSaveMessage(null)
-    void pickFolder(newIndex, '')
+    pickFolder(newIndex)
   }, [draft, pickFolder])
 
   const removeFolder = useCallback((index: number) => {
@@ -527,7 +514,7 @@ export function SettingsPanel(): ReactNode {
                   value={folder.path}
                   onChange={(e) => updateFolder(index, { path: e.target.value })}
                 />
-                <button style={btn} onClick={() => void pickFolder(index, folder.path)}>选择目录…</button>
+                <button style={btn} onClick={() => pickFolder(index)}>选择目录…</button>
               </div>
               <div style={fieldRow}>
                 <span style={fieldLabel}>显示名</span>

@@ -28,11 +28,8 @@
  */
 
 import { mkdirSync, writeFileSync, rmSync, existsSync, statSync, copyFileSync } from 'node:fs'
-import { readdir, stat, writeFile, unlink } from 'node:fs/promises'
-import { spawn } from 'node:child_process'
-import { tmpdir } from 'node:os'
+import { readdir, stat } from 'node:fs/promises'
 import { dirname, join, resolve, sep, isAbsolute } from 'node:path'
-import { createRequire } from 'node:module'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
@@ -533,53 +530,64 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     },
   })
 
-  // ── 原生目录选择 ───────────────────────────────────────────────────────
-  // 两级原生方案，全部在插件侧实现（不改宿主）：
-  //   1) 宿主是 Electron 且本行跑在主进程 → dialog.showOpenDialog（原生文件夹选择框）；
-  //   2) 否则起一个 PowerShell 子进程调 Windows 现代对话框 IFileOpenDialog
-  //      （FOS_PICKFOLDERS：可切盘符、可输入路径、可搜索）。异步 spawn，不阻塞事件循环。
-  // 两者都不可用（非 win32 / 被系统策略禁掉 Add-Type）→ 返回 native:false，
-  // 前端自动回落到 /api/kb/browse 内置模态浏览器。
-  // 注意：对话框打开期间本 HTTP 请求挂起等待，用户操作完才响应。
+  // ── 目录搜索（内置浏览器的「搜索」能力）─────────────────────────────────
+  // 在 root 之下做有界广度优先遍历，收集名字包含关键词的子目录。
+  // 用节点数 / 深度 / 时间三重上限兜底，避免在超大目录树上卡住事件循环——
+  // 本行跑在宿主进程内，长时间同步阻塞会冻结所有 HTTP 响应，绝不允许。
   webServer.register({
     kind: 'exact',
-    path: '/api/kb/pick-folder',
+    path: '/api/kb/search-dir',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
       try {
         const url = new URL(req.url ?? '/', 'http://localhost')
-        const probe = url.searchParams.get('probe') === '1'
-        const defaultPath = url.searchParams.get('path')?.trim() || undefined
-        const electron = await loadElectronDialog()
-        if (probe) {
-          return sendJson(res, 200, {
-            native: electron !== null,
-            loadError: electron === null ? lastElectronError : '',
-            platform: process.platform,
-            psFallback: process.platform === 'win32',
-          })
+        const keyword = (url.searchParams.get('q') ?? '').trim().toLowerCase()
+        let root = (url.searchParams.get('root') ?? '').trim()
+        if (keyword === '') return sendJson(res, 200, { matches: [], truncated: false })
+        if (root === '') {
+          if (process.platform === 'win32') return sendJson(res, 400, { error: '请先选择要搜索的磁盘或目录' })
+          root = '/'
         }
-        // 第一级：Electron 原生对话框。
-        if (electron !== null) {
+        const start = resolve(root)
+        const info = await safeStat(start)
+        if (info === null || !info.isDirectory()) {
+          return sendJson(res, 400, { error: `目录不存在或不是目录：${start}` })
+        }
+        const deadline = Date.now() + SEARCH_TIME_BUDGET_MS
+        const queue: Array<{ dir: string; depth: number }> = [{ dir: start, depth: 0 }]
+        const matches: Array<{ name: string; path: string }> = []
+        let visited = 0
+        let truncated = false
+        while (queue.length > 0) {
+          const cur = queue.shift()
+          if (cur === undefined) break
+          // 时间预算到 → 直接收工并标记截断（已收集的结果照常返回）。
+          if (Date.now() > deadline) { truncated = true; break }
+          if (cur.depth >= SEARCH_MAX_DEPTH) { truncated = true; continue }
+          let dirents: import('node:fs').Dirent[]
           try {
-            const result = await openElectronFolderDialog(electron, defaultPath)
-            if (result === null) return sendJson(res, 200, { native: true, via: 'electron', canceled: true })
-            return sendJson(res, 200, { native: true, via: 'electron', canceled: false, path: result })
-          } catch (error) {
-            // 弹窗失败不直接放弃，继续试 PowerShell 原生对话框。
-            console.warn('[kb] Electron 对话框失败，改用 PowerShell 兜底：', error)
+            dirents = await readdir(cur.dir, { withFileTypes: true })
+          } catch {
+            // 无权限 / 竞态删除的目录跳过即可，不影响整体搜索。
+            continue
           }
+          for (const d of dirents) {
+            if (!d.isDirectory()) continue
+            if (BROWSE_SKIP.has(d.name)) continue
+            visited++
+            const childPath = join(cur.dir, d.name)
+            if (d.name.toLowerCase().includes(keyword)) {
+              matches.push({ name: d.name, path: childPath })
+              if (matches.length >= SEARCH_MAX_RESULTS) { truncated = true; break }
+            }
+            if (visited >= SEARCH_MAX_NODES) { truncated = true; break }
+            queue.push({ dir: childPath, depth: cur.depth + 1 })
+          }
+          if (truncated) break
         }
-        // 第二级：PowerShell 原生对话框（仅 Windows）。
-        const ps = await pickFolderViaPowerShell(defaultPath)
-        if (ps.ok) {
-          return ps.canceled === true
-            ? sendJson(res, 200, { native: true, via: 'powershell', canceled: true })
-            : sendJson(res, 200, { native: true, via: 'powershell', canceled: false, path: ps.path })
-        }
-        return sendJson(res, 200, { native: false, error: ps.error })
+        matches.sort((a, b) => a.path.localeCompare(b.path, 'zh'))
+        return sendJson(res, 200, { matches, truncated })
       } catch (error) {
-        // 端点异常不应让设置页卡死：报错也走回落，前端改用模态框。
-        return sendJson(res, 200, { native: false, error: error instanceof Error ? error.message : String(error) })
+        return sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
       }
     },
   })
@@ -871,6 +879,11 @@ const BROWSE_SKIP = new Set([
 ])
 /** 单层最多列出的子目录数（防止超大目录一次返回过多）。 */
 const BROWSE_LIMIT = 1000
+/** 目录搜索：最大结果数、最大访问节点数、最大下探深度、时间预算（毫秒）。 */
+const SEARCH_MAX_RESULTS = 200
+const SEARCH_MAX_NODES = 6000
+const SEARCH_MAX_DEPTH = 6
+const SEARCH_TIME_BUDGET_MS = 4000
 
 /** 树节点（目录或文件）。 */
 export interface TreeNode {
@@ -1077,216 +1090,3 @@ async function classifyWithLlm(
     tags: Array.isArray(parsed.tags) ? parsed.tags.map(String) : [],
   }
 }
-
-// ── 原生目录选择辅助 ─────────────────────────────────────────────────────
-
-/** 最近一次 Electron 模块加载失败原因（供 probe 诊断输出）。 */
-let lastElectronError = ''
-
-interface ElectronDialogModule {
-  dialog: { showOpenDialog(...args: unknown[]): Promise<{ canceled: boolean; filePaths: string[] }> }
-  BrowserWindow?: { getFocusedWindow(): unknown; getAllWindows(): unknown[] }
-}
-
-/**
- * 尝试拿到宿主 Electron 的 dialog 模块；拿不到返回 null 并记录原因。
- * 注意：Electron 入口用 defineProperty 懒加载导出，Node 的 CJS 命名导出静态
- * 探测识别不到 → 真正的 API 对象挂在 default 上，必须优先取 default。
- */
-async function loadElectronDialog(): Promise<ElectronDialogModule | null> {
-  const spec = 'electron'
-  let mod: Record<string, unknown> | undefined
-  let loadError = ''
-  try {
-    mod = await import(spec) as Record<string, unknown>
-  } catch (error) {
-    loadError = error instanceof Error ? error.message : String(error)
-    // ESM 通道失败时退回 CJS require：本行若跑在 Electron 主进程里，
-    // require('electron') 一定返回完整的 API 对象。
-    try {
-      mod = createRequire(import.meta.url)(spec) as Record<string, unknown>
-    } catch {
-      mod = undefined
-    }
-  }
-  if (mod === undefined) {
-    lastElectronError = loadError
-    return null
-  }
-  const ns = (mod.default ?? mod) as Partial<ElectronDialogModule>
-  if (ns?.dialog?.showOpenDialog === undefined) {
-    lastElectronError = loadError || 'electron 模块没有 dialog.showOpenDialog'
-    return null
-  }
-  lastElectronError = ''
-  return ns as ElectronDialogModule
-}
-
-/** 弹出 Electron 原生文件夹选择框；取消返回 null。 */
-async function openElectronFolderDialog(
-  electron: ElectronDialogModule,
-  defaultPath: string | undefined,
-): Promise<string | null> {
-  // 尽量挂到聚焦窗口上（窗口级模态），否则对话框可能落在主窗口后面。
-  const browserWindow = electron.BrowserWindow
-  const parent = browserWindow?.getFocusedWindow() ?? browserWindow?.getAllWindows()[0]
-  const options = {
-    title: '选择监控目录',
-    buttonLabel: '选择此目录',
-    defaultPath,
-    properties: ['openDirectory', 'createDirectory'],
-  }
-  const result = parent === undefined || parent === null
-    ? await electron.dialog.showOpenDialog(options)
-    : await electron.dialog.showOpenDialog(parent, options)
-  if (result.canceled || result.filePaths.length === 0) return null
-  return result.filePaths[0]
-}
-
-/**
- * PowerShell 兜底：用 COM 调 Windows 现代文件夹选择对话框（IFileOpenDialog +
- * FOS_PICKFOLDERS），与资源管理器同款——能切盘符、能输入路径、能搜索。
- * 对话框可能挂几分钟，所以单独 spawn（不走 subproc 的信号量，免得饿死解析任务）。
- * 脚本经临时文件下发（含 C# 与中文，避开命令行转义），初始路径经环境变量传入（避免引号注入）。
- * 非 win32 / Add-Type 被系统策略禁用 / 用户取消 → ok:false 或 canceled:true。
- */
-async function pickFolderViaPowerShell(defaultPath: string | undefined): Promise<
-  { ok: true; canceled?: undefined; path?: string } |
-  { ok: true; canceled: true; path?: undefined } |
-  { ok: false; error: string }
-> {
-  if (process.platform !== 'win32') return { ok: false, error: '当前平台无 PowerShell 兜底' }
-  const scriptFile = join(tmpdir(), `kb-pick-folder-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.ps1`)
-  try {
-    // UTF-8 带 BOM：Windows PowerShell 5.1 按 ANSI 解析无 BOM 文件会让中文乱码。
-    await writeFile(scriptFile, '\ufeff' + POWERSHELL_PICK_FOLDER_SCRIPT, 'utf8')
-    const output = await new Promise<string>((resolvePromise, rejectPromise) => {
-      let child: ReturnType<typeof spawn>
-      try {
-        // -STA 必需：powershell.exe 默认 MTA，而 IFileDialog 要求单线程套间。
-        child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', scriptFile], {
-          env: { ...process.env, KB_PICK_PATH: defaultPath ?? '' },
-          windowsHide: true,
-          shell: false,
-        })
-      } catch (error) {
-        rejectPromise(error)
-        return
-      }
-      let stdout = ''
-      let stderr = ''
-      const timer = setTimeout(() => {
-        try { child.kill() } catch { /* 已结束 */ }
-        rejectPromise(new Error('选择目录超时（5 分钟）'))
-      }, 300_000)
-      child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8') })
-      child.stderr?.on('data', (chunk: Buffer) => { if (stderr.length < 2000) stderr += chunk.toString('utf8') })
-      child.on('error', error => { clearTimeout(timer); rejectPromise(error) })
-      child.on('close', code => {
-        clearTimeout(timer)
-        if (code === 0 || stdout.trim() !== '') resolvePromise(stdout.trim())
-        else rejectPromise(new Error(stderr.trim() || `powershell 退出码 ${String(code)}`))
-      })
-    })
-    if (output === '' || output === 'CANCELED') return { ok: true, canceled: true }
-    return { ok: true, path: output.split(/\r?\n/).pop()?.trim() }
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) }
-  } finally {
-    // 临时脚本用完即删；Windows 句柄释放有延迟，删失败无所谓。
-    void unlink(scriptFile).catch(() => undefined)
-  }
-}
-
-/** IFileOpenDialog 的 COM 声明（vtable 顺序必须与接口继承链完全一致）。 */
-const POWERSHELL_PICK_FOLDER_SCRIPT = `
-$ErrorActionPreference = 'Stop'
-# 子进程 stdout 默认跟随系统 ANSI 代码页，中文路径会乱码 → 强制 UTF-8 输出。
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public class KbFolderDialog {
-    [ComImport, Guid("d57c7288-d4ad-4768-be02-9d969532d960"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IFileOpenDialog {
-        // IModalWindow
-        int Show(IntPtr parent);
-        // IFileDialog（方法顺序必须与 COM vtable 完全一致）
-        int SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
-        int SetFileTypeIndex(uint iFileType);
-        int GetFileTypeIndex(out uint piFileType);
-        int Advise(IntPtr pfde, out uint pdwCookie);
-        int Unadvise(uint dwCookie);
-        int SetOptions(uint fos);
-        int GetOptions(out uint pfos);
-        int SetDefaultFolder(IShellItem psi);
-        int SetFolder(IShellItem psi);
-        int GetFolder(out IShellItem ppsi);
-        int GetCurrentSelection(out IShellItem ppsi);
-        int SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
-        int GetFileName(out IntPtr pszName);
-        int SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
-        int SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
-        int SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
-        int GetResult(out IShellItem ppsi);
-        int SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
-        int Close(int hr);
-        int Cancel();
-        int SetClientGuid(ref Guid guid);
-        int ClearClientData();
-        int SetFilter(IntPtr pFilter);
-        int GetFilter(out IntPtr pFilter);
-        // IFileOpenDialog 自有（vtable 顺序决定槽位，名字须唯一避免与基类 GetFileName 冲突）。
-        int GetResults(out IntPtr ppenum);
-        int GetFileNameOpen(out IntPtr pszName);
-    }
-    [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IShellItem {
-        void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
-        void GetParent(out IShellItem ppsi);
-        void GetDisplayName(uint sigdnName, out IntPtr ppszName);
-        void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
-        void Compare(IShellItem psi, uint hint, out int piOrder);
-    }
-    [ComImport, Guid("dc1c5a9c-e88a-4dde-a5a1-60f82a202ae7")]
-    class FileOpenDialogRCW { }
-    public static string Pick(string initialPath) {
-        IFileOpenDialog dlg = (IFileOpenDialog)new FileOpenDialogRCW();
-        // FOS_PICKFOLDERS(0x20) | FOS_FORCEFILESYSTEM(0x40)：只选文件系统里的真实文件夹。
-        dlg.SetOptions(0x20 | 0x40);
-        dlg.SetTitle("\\u9009\\u62e9\\u76d1\\u63a7\\u76ee\\u5f55");
-        dlg.SetOkButtonLabel("\\u9009\\u62e9\\u6b64\\u76ee\\u5f55");
-        Guid iid = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
-        IntPtr ppidl = IntPtr.Zero;
-        try {
-            if (!string.IsNullOrEmpty(initialPath) &&
-                SHCreateItemFromParsingName(initialPath, IntPtr.Zero, ref iid, out ppidl) == 0 &&
-                ppidl != IntPtr.Zero) {
-                // GetTypedObjectForIUnknown 直接接管这个引用，不能再手动 Release。
-                IShellItem initial = (IShellItem)Marshal.GetTypedObjectForIUnknown(ppidl, typeof(IShellItem));
-                ppidl = IntPtr.Zero;
-                dlg.SetFolder(initial);
-            }
-        } catch { }
-        if (ppidl != IntPtr.Zero) Marshal.Release(ppidl);
-        if (dlg.Show(IntPtr.Zero) != 0) return null; // 用户取消
-        IShellItem item;
-        dlg.GetResult(out item);
-        IntPtr namePtr;
-        item.GetDisplayName(0x80058000, out namePtr); // SIGDN_FILESYSPATH
-        string path = Marshal.PtrToStringUni(namePtr);
-        Marshal.FreeCoTaskMem(namePtr);
-        return path;
-    }
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    static extern int SHCreateItemFromParsingName([MarshalAs(UnmanagedType.LPWStr)] string path, IntPtr pbc, ref Guid riid, out IntPtr ppv);
-}
-'@
-try {
-    $path = [KbFolderDialog]::Pick($env:KB_PICK_PATH)
-    if ($null -eq $path) { 'CANCELED' } else { $path }
-} catch {
-    Write-Error $_
-    exit 1
-}
-`
