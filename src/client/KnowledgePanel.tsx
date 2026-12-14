@@ -1462,7 +1462,7 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                 <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
                   <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0 }}>
                     <span style={{ color: 'var(--dsw-alias-label-primary)', flex: '0 1 auto', minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{entry.name}</span>
-                    <span style={{ color: 'var(--dsw-alias-label-tertiary)', fontSize: 11.5, flexShrink: 0, whiteSpace: 'nowrap' }}>
+                    <span style={{ color: 'var(--dsw-alias-label-tertiary)', fontSize: 11.5, flex: '0 1 auto', minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={`${entry.category} / ${entry.source ?? ''}`}>
                       {entry.category} / {entry.source ?? ''}
                     </span>
                   </div>
