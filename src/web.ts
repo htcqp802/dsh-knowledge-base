@@ -30,6 +30,7 @@
 import { mkdirSync, writeFileSync, rmSync, existsSync, statSync, copyFileSync } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
 import { dirname, join, resolve, sep, isAbsolute } from 'node:path'
+import { createRequire } from 'node:module'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
@@ -542,6 +543,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     handler: async (req: IncomingMessage, res: ServerResponse) => {
       try {
         const url = new URL(req.url ?? '/', 'http://localhost')
+        const probe = url.searchParams.get('probe') === '1'
         const defaultPath = url.searchParams.get('path')?.trim() || undefined
         // 用变量说明符绕过类型解析（项目里没有 electron 的 .d.ts，运行时由宿主提供）。
         const spec = 'electron'
@@ -549,12 +551,41 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
           showOpenDialog(...args: unknown[]): Promise<{ canceled: boolean; filePaths: string[] }>
         } | undefined
         let browserWindow: { getFocusedWindow(): unknown; getAllWindows(): unknown[] } | undefined
+        let loadError = ''
+        let modKeys: string[] = []
         try {
-          const electron = await import(spec) as { dialog?: typeof dialog; BrowserWindow?: typeof browserWindow }
-          dialog = electron.dialog
-          browserWindow = electron.BrowserWindow
-        } catch {
-          dialog = undefined
+          let mod: Record<string, unknown> | undefined
+          try {
+            mod = await import(spec) as Record<string, unknown>
+          } catch (error) {
+            loadError = error instanceof Error ? error.message : String(error)
+            // ESM 通道失败时退回 CJS require：宿主是 Electron 主进程的话，
+            // require('electron') 一定返回完整的 API 对象。
+            try {
+              const req = createRequire(import.meta.url)
+              mod = req(spec) as Record<string, unknown>
+              loadError += '（已改用 require）'
+            } catch {
+              mod = undefined
+            }
+          }
+          if (mod !== undefined) {
+            modKeys = Object.keys(mod)
+            // Electron 的入口用 defineProperty 懒加载导出，Node 的 CJS 命名导出
+            // 静态探测拿不到 → 真正的 API 对象挂在 default 上，必须优先取 default。
+            const ns = ((mod.default ?? mod) ?? {}) as {
+              dialog?: typeof dialog
+              BrowserWindow?: typeof browserWindow
+            }
+            dialog = ns.dialog
+            browserWindow = ns.BrowserWindow
+          }
+        } catch (error) {
+          loadError = error instanceof Error ? error.message : String(error)
+        }
+        // 诊断模式：只报告可用性，不弹对话框（供排障 fetch）。
+        if (probe) {
+          return sendJson(res, 200, { native: dialog?.showOpenDialog !== undefined, loadError, keys: modKeys })
         }
         if (dialog?.showOpenDialog === undefined) {
           return sendJson(res, 200, { native: false })
