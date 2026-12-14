@@ -12,6 +12,7 @@
  */
 
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { FolderPicker } from './FolderPicker.tsx'
 
 /** 使用模式。 */
 type KbMode = 'upload' | 'mirror'
@@ -194,6 +195,8 @@ export function SettingsPanel(): ReactNode {
   const [maintaining, setMaintaining] = useState(false)
   const [maintenanceResult, setMaintenanceResult] = useState<string | null>(null)
   const [migrateOnSave, setMigrateOnSave] = useState(false)
+  // 目录选择弹窗：记录正在编辑哪一条目录（索引），null = 未打开。
+  const [pickingIndex, setPickingIndex] = useState<number | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -322,9 +325,11 @@ export function SettingsPanel(): ReactNode {
   }, [])
 
   const addFolder = useCallback(() => {
+    // 追加一条空目录后立即打开选择器，定位到这条（索引 = 追加前的长度）。
+    setPickingIndex(draft?.folders.length ?? 0)
     setDraft((prev) => (prev === null ? prev : { ...prev, folders: [...prev.folders, { path: '', categoryDepth: 1, recursive: true }] }))
     setSaveMessage(null)
-  }, [])
+  }, [draft])
 
   const removeFolder = useCallback((index: number) => {
     setDraft((prev) => (prev === null ? prev : { ...prev, folders: prev.folders.filter((_, i) => i !== index) }))
@@ -499,6 +504,7 @@ export function SettingsPanel(): ReactNode {
                   value={folder.path}
                   onChange={(e) => updateFolder(index, { path: e.target.value })}
                 />
+                <button style={btn} onClick={() => setPickingIndex(index)}>选择目录…</button>
               </div>
               <div style={fieldRow}>
                 <span style={fieldLabel}>显示名</span>
@@ -680,6 +686,18 @@ export function SettingsPanel(): ReactNode {
           放弃改动
         </button>
       </div>
+
+      {/* ── 目录选择弹窗（按需渲染） ── */}
+      {pickingIndex !== null && draft.folders[pickingIndex] !== undefined && (
+        <FolderPicker
+          initialPath={draft.folders[pickingIndex]?.path ?? ''}
+          onClose={() => setPickingIndex(null)}
+          onPick={(path) => {
+            updateFolder(pickingIndex, { path })
+            setPickingIndex(null)
+          }}
+        />
+      )}
     </div>
   )
 }

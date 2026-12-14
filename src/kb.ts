@@ -409,6 +409,78 @@ export function removeCategory(db: DatabaseSync, name: string): boolean {
   return true
 }
 
+/**
+ * ── 通用 meta 读写 ──────────────────────────────────────────────────────
+ * meta 表是 key/value 文本存储。这里提供通用出口，供跨插件行共享状态
+ * （host 工具行写、web 端点行读——两行各持一个连接，但指向同一个 SQLite 文件）。
+ */
+export function getMeta(db: DatabaseSync, key: string): string | undefined {
+  const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value: string } | undefined
+  return row?.value
+}
+
+export function setMeta(db: DatabaseSync, key: string, value: string): void {
+  db.prepare(
+    'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+  ).run(key, value)
+}
+
+/**
+ * ── 同步进度（跨插件行） ──────────────────────────────────────────────────
+ *
+ * 扫描器只在 host 工具行运行；Web UI 走 web 端点行。两者用同一个 SQLite 文件，
+ * 所以扫描器把进度写进 meta，Web 端读出来即可显示「同步中 x/y」——不需要 IPC。
+ * 首屏切到映射模式时，扫描刚在后台起跑，这份进度正是"首次加载会卡一下"的提示来源。
+ */
+const META_SYNC_STATUS = 'sync_status'
+
+/** 一轮同步的进度快照。 */
+export interface SyncStatus {
+  /** 是否有同步正在进行。 */
+  running: boolean
+  /** 触发原因（启动扫描 / 定时兜底 / 手动同步…）。 */
+  reason: string
+  /** 本轮预计文件总数（未知时为 0）。 */
+  total: number
+  /** 已处理文件数。 */
+  done: number
+  /** 新增/更新/失败计数（供进度文案）。 */
+  added: number
+  updated: number
+  failed: number
+  /** 本轮开始与结束时间戳（毫秒）。 */
+  startedAt: number
+  finishedAt: number | null
+}
+
+/** 写入同步进度（host 行调用）。 */
+export function setSyncStatus(db: DatabaseSync, status: SyncStatus): void {
+  setMeta(db, META_SYNC_STATUS, JSON.stringify(status))
+}
+
+/**
+ * 读取同步进度（web 行调用）。
+ *
+ * 兜底：meta 里没有记录、或记录陈旧（超过 staleMs 仍是 running，多半是宿主
+ * 被强杀留下的脏值）→ 返回 null，让 UI 不显示"同步中"。
+ */
+export function getSyncStatus(db: DatabaseSync, staleMs = 5 * 60 * 1000): SyncStatus | null {
+  const raw = getMeta(db, META_SYNC_STATUS)
+  if (raw === undefined) return null
+  try {
+    const parsed = JSON.parse(raw) as SyncStatus
+    if (typeof parsed.running !== 'boolean' || typeof parsed.startedAt !== 'number') return null
+    // running 但长时间没更新 → 视为脏数据（宿主异常退出没来得及收尾）。
+    if (parsed.running) {
+      const anchor = Math.max(parsed.startedAt, parsed.finishedAt ?? 0)
+      if (Date.now() - anchor > staleMs) return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
 /** 分类删除（含级联）的三种结果。 */
 export type DeleteCategoryResult =
   | { status: 'deleted'; entries: number; files: number; monitoredFiles: number }

@@ -166,7 +166,9 @@ async function main() {
   await build({ ...hostOptions, entryPoints: [join(root, 'src/index.ts')], outfile: join(outDir, 'index.js') })
   await build({ ...hostOptions, entryPoints: [join(root, 'src/web.ts')], outfile: join(outDir, 'web.js') })
   const clientSize = await buildClient()
-  console.log(`[build] 完成：lib/index.js, lib/web.js, lib/client.js (${clientSize} bytes), lib/types/`)
+  // bundle 模式不生成声明，别在完成消息里虚报 lib/types/。
+  const declNote = bundleOnly ? '' : ', lib/types/'
+  console.log(`[build] 完成：lib/index.js, lib/web.js, lib/client.js (${clientSize} bytes)${declNote}`)
 }
 
 main().catch((error) => {

@@ -38,4 +38,23 @@ export interface Config {
 export declare const Config: Schema<Config>;
 export declare const inject: string[];
 export declare function apply(ctx: Context, config: Config): (() => void) | void;
+/** 树节点（目录或文件）。 */
+export interface TreeNode {
+    /** 显示名（目录名或文件名）。 */
+    name: string;
+    /** 相对监控根的路径（以 `/` 分隔，空串=根自身）。用于前端稳定 key。 */
+    relPath: string;
+    /** 节点类型。 */
+    type: 'dir' | 'file';
+    /** 子节点（目录才有，已排序）。 */
+    children?: TreeNode[];
+    /** 文件才有：source（label/相对路径），点开内容时按它取条目。 */
+    source?: string;
+    /** 文件才有：切块数。 */
+    chunks?: number;
+    /** 文件才有：首块摘要（悬浮提示）。 */
+    summary?: string;
+    /** 目录才有：其下文件总数（含子目录）。 */
+    fileCount?: number;
+}
 //# sourceMappingURL=web.d.ts.map

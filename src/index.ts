@@ -30,7 +30,7 @@ import {
 } from './kb.ts'
 import { parseDocument, suggestCategory } from './parse.ts'
 import { normalizeFolders, normalizeSync, type RawFolderConfig, type RawSyncConfig } from './folders.ts'
-import { FolderScanner, pythonAvailable } from './scanner.ts'
+import { FolderScanner } from './scanner.ts'
 import { detectPython } from './office.ts'
 import { getSettings, type KbSettings } from './config.ts'
 
@@ -351,7 +351,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
       render: (_args, value) => [{ type: 'text', text: value }],
     },
     async execute(args: { problemsOnly?: boolean }) {
-      const python = detectPython(syncSpec.pythonPath)
+      const python = await detectPython(syncSpec.pythonPath)
       if (args.problemsOnly === true) {
         return JSON.stringify({
           problems: listProblemFiles(db).map((row) => ({
@@ -391,7 +391,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
           maxFiles: syncSpec.maxFiles,
         },
         office: {
-          pythonAvailable: pythonAvailable(syncSpec.pythonPath),
+          pythonAvailable: python !== undefined,
           pythonPath: python ?? null,
           note: python === undefined
             ? '未检测到 Python：docx/xlsx 会走内置 JS 解析（能力等价），doc/xls 走内置 OLE2 解析'

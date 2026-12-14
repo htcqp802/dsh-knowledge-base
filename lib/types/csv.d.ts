@@ -20,6 +20,13 @@ export interface CsvParseResult {
 /** 解析 CSV/TSV 文件为文本。 */
 export declare function parseCsv(filePath: string): CsvParseResult;
 /**
+ * 由已读出的 buffer 生成 CSV/TSV 文本（编码自动识别）。
+ *
+ * 给异步读取路径复用：调用方用 `fs/promises.readFile` 拿到 buffer，
+ * 避免在宿主进程内同步读文件。
+ */
+export declare function csvBufferToText(buffer: Buffer, filePath: string): string;
+/**
  * 解码为文本：按「BOM → UTF-8 严格 → GB18030 → Big5 → latin1」逐级降级。
  * UTF-8 用 fatal 模式严格校验，避免把 GBK 内容误当 UTF-8 解出乱码。
  */

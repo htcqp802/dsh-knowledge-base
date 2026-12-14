@@ -17,10 +17,10 @@
  * 模块可用性探一次即缓存，避免反复起进程。
  */
 
-import { spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { runCommand } from './subproc.ts'
 import { extractDocxFromXml, extractXlsxFromXml } from './ooxml.ts'
 import { parseDoc } from './doc.ts'
 import { parseXls } from './xls.ts'
@@ -30,10 +30,15 @@ const SPAWN_TIMEOUT = 60_000
 /** 外部命令输出上限（64MB）。 */
 const MAX_BUFFER = 64 * 1024 * 1024
 
-/** Python 解释器探测结果缓存（进程内只探一次）。 */
-let cachedPython: string | null | undefined
-/** 模块可用性缓存：`解释器::模块` → 是否可用。 */
-const moduleCache = new Map<string, boolean>()
+/**
+ * Python 解释器探测结果缓存（进程内只探一次）。
+ * 存 Promise 而非值，是为了并发请求共享同一次探测（避免同时起多个 python 进程）。
+ */
+let cachedPython: Promise<string | undefined> | undefined
+/** 模块可用性缓存：`解释器::模块` → 探测 Promise。 */
+const moduleCache = new Map<string, Promise<boolean>>()
+/** soffice 定位结果缓存（Promise，只探一次）。 */
+let cachedSoffice: Promise<string | undefined> | undefined
 
 export interface OfficeParseOptions {
   /** 用户配置的 Python 解释器路径（空串表示自动探测）。 */
@@ -45,7 +50,7 @@ export async function parseDocx(filePath: string, options: OfficeParseOptions = 
   const errors: string[] = []
 
   // ① Python + python-docx
-  const viaPython = tryDocxWithPython(filePath, options)
+  const viaPython = await tryDocxWithPython(filePath, options)
   if (viaPython.ok) return viaPython.text
   if (viaPython.reason !== undefined) errors.push(viaPython.reason)
 
@@ -57,7 +62,7 @@ export async function parseDocx(filePath: string, options: OfficeParseOptions = 
   }
 
   // ③ 外部转换器
-  const viaConverter = tryConverters(filePath, 'docx')
+  const viaConverter = await tryConverters(filePath, 'docx')
   if (viaConverter.ok) return viaConverter.text
   if (viaConverter.reason !== undefined) errors.push(viaConverter.reason)
 
@@ -69,7 +74,7 @@ export async function parseXlsx(filePath: string, options: OfficeParseOptions = 
   const errors: string[] = []
 
   // ① Python + openpyxl
-  const viaPython = tryXlsxWithPython(filePath, options)
+  const viaPython = await tryXlsxWithPython(filePath, options)
   if (viaPython.ok) return viaPython.text
   if (viaPython.reason !== undefined) errors.push(viaPython.reason)
 
@@ -81,7 +86,7 @@ export async function parseXlsx(filePath: string, options: OfficeParseOptions = 
   }
 
   // ③ 外部转换器
-  const viaConverter = tryConverters(filePath, 'xlsx')
+  const viaConverter = await tryConverters(filePath, 'xlsx')
   if (viaConverter.ok) return viaConverter.text
   if (viaConverter.reason !== undefined) errors.push(viaConverter.reason)
 
@@ -93,7 +98,7 @@ export async function parseLegacyDoc(filePath: string, options: OfficeParseOptio
   const errors: string[] = []
 
   // ① 外部转换器（soffice 对老变体兼容性最好）
-  const viaConverter = tryConverters(filePath, 'doc')
+  const viaConverter = await tryConverters(filePath, 'doc')
   if (viaConverter.ok) return viaConverter.text
   if (viaConverter.reason !== undefined) errors.push(viaConverter.reason)
 
@@ -117,7 +122,7 @@ export async function parseLegacyXls(filePath: string, options: OfficeParseOptio
   const errors: string[] = []
 
   // ① 外部转换器（soffice 可另存为 xlsx/csv）
-  const viaConverter = tryConverters(filePath, 'xls')
+  const viaConverter = await tryConverters(filePath, 'xls')
   if (viaConverter.ok) return viaConverter.text
   if (viaConverter.reason !== undefined) errors.push(viaConverter.reason)
 
@@ -132,7 +137,7 @@ export async function parseLegacyXls(filePath: string, options: OfficeParseOptio
   }
 
   // ③ Python + pandas/xlrd（若环境已装）
-  const viaPython = tryXlsWithPython(filePath, options)
+  const viaPython = await tryXlsWithPython(filePath, options)
   if (viaPython.ok) return viaPython.text
   if (viaPython.reason !== undefined) errors.push(viaPython.reason)
 
@@ -168,9 +173,21 @@ interface Attempt {
   reason?: string
 }
 
-/** 探测可用的 Python 解释器（结果缓存）。 */
-export function detectPython(userPath?: string): string | undefined {
-  if (cachedPython !== undefined) return cachedPython ?? undefined
+/**
+ * 探测可用的 Python 解释器（结果缓存，并发共享同一次探测）。
+ *
+ * 必须异步：起 Python 进程要 1~2 秒，同步版会冻结宿主事件循环。
+ */
+export async function detectPython(userPath?: string): Promise<string | undefined> {
+  // 缓存不带 userPath 维度：探测顺序本身就把配置路径放在最前，
+  // 同一进程内 syncSpec.pythonPath 不会变（改了要重启），无需分键。
+  if (cachedPython !== undefined) return cachedPython
+  cachedPython = probePython(userPath).catch(() => undefined)
+  return cachedPython
+}
+
+/** 真正执行 Python 探测（按候选顺序逐个试跑）。 */
+async function probePython(userPath?: string): Promise<string | undefined> {
   const candidates: string[] = []
   if (userPath !== undefined && userPath.trim() !== '') candidates.push(userPath.trim())
   const fromEnv = process.env.DSH_KB_PYTHON
@@ -191,57 +208,51 @@ export function detectPython(userPath?: string): string | undefined {
   candidates.push('python', 'python3', 'py')
 
   for (const candidate of candidates) {
-    if (hasModule(candidate, 'sys')) {
-      cachedPython = candidate
-      return candidate
-    }
+    if (await hasModule(candidate, 'sys')) return candidate
   }
-  cachedPython = null
   return undefined
 }
 
 /** 检查某 Python 是否可执行且能导入指定模块（结果缓存）。 */
-function hasModule(python: string, module: string): boolean {
+function hasModule(python: string, module: string): Promise<boolean> {
   const key = `${python}::${module}`
   const cached = moduleCache.get(key)
   if (cached !== undefined) return cached
-  const result = spawnSync(python, ['-c', `import ${module}`], {
-    encoding: 'utf8',
-    timeout: 20_000,
+  const pending = runCommand(python, ['-c', `import ${module}`], {
+    timeoutMs: 20_000,
     maxBuffer: MAX_BUFFER,
-  })
-  const ok = result.status === 0
-  moduleCache.set(key, ok)
-  return ok
+  }).then(result => result.status === 0)
+  moduleCache.set(key, pending)
+  return pending
 }
 
 /** docx → 文本（python-docx）。 */
-function tryDocxWithPython(filePath: string, options: OfficeParseOptions): Attempt {
-  const python = detectPython(options.pythonPath)
+async function tryDocxWithPython(filePath: string, options: OfficeParseOptions): Promise<Attempt> {
+  const python = await detectPython(options.pythonPath)
   if (python === undefined) return { ok: false, text: '', reason: '未找到可用的 Python 解释器' }
-  if (!hasModule(python, 'docx')) return { ok: false, text: '', reason: 'Python 缺少 python-docx 模块' }
-  const result = runPythonScript(python, DOCX_SCRIPT, filePath)
+  if (!await hasModule(python, 'docx')) return { ok: false, text: '', reason: 'Python 缺少 python-docx 模块' }
+  const result = await runPythonScript(python, DOCX_SCRIPT, filePath)
   if (!result.ok) return { ok: false, text: '', reason: `python-docx 解析失败：${result.error}` }
   return { ok: true, text: result.stdout }
 }
 
 /** xlsx → 文本（openpyxl）。 */
-function tryXlsxWithPython(filePath: string, options: OfficeParseOptions): Attempt {
-  const python = detectPython(options.pythonPath)
+async function tryXlsxWithPython(filePath: string, options: OfficeParseOptions): Promise<Attempt> {
+  const python = await detectPython(options.pythonPath)
   if (python === undefined) return { ok: false, text: '', reason: '未找到可用的 Python 解释器' }
-  if (!hasModule(python, 'openpyxl')) return { ok: false, text: '', reason: 'Python 缺少 openpyxl 模块' }
-  const result = runPythonScript(python, XLSX_SCRIPT, filePath)
+  if (!await hasModule(python, 'openpyxl')) return { ok: false, text: '', reason: 'Python 缺少 openpyxl 模块' }
+  const result = await runPythonScript(python, XLSX_SCRIPT, filePath)
   if (!result.ok) return { ok: false, text: '', reason: `openpyxl 解析失败：${result.error}` }
   return { ok: true, text: result.stdout }
 }
 
 /** xls → 文本（pandas + xlrd；多数环境未装，仅作最后兜底）。 */
-function tryXlsWithPython(filePath: string, options: OfficeParseOptions): Attempt {
-  const python = detectPython(options.pythonPath)
+async function tryXlsWithPython(filePath: string, options: OfficeParseOptions): Promise<Attempt> {
+  const python = await detectPython(options.pythonPath)
   if (python === undefined) return { ok: false, text: '', reason: '未找到可用的 Python 解释器' }
-  if (!hasModule(python, 'pandas')) return { ok: false, text: '', reason: 'Python 缺少 pandas 模块' }
-  if (!hasModule(python, 'xlrd')) return { ok: false, text: '', reason: 'Python 缺少 xlrd 模块（读取 .xls 所必需）' }
-  const result = runPythonScript(python, XLS_SCRIPT, filePath)
+  if (!await hasModule(python, 'pandas')) return { ok: false, text: '', reason: 'Python 缺少 pandas 模块' }
+  if (!await hasModule(python, 'xlrd')) return { ok: false, text: '', reason: 'Python 缺少 xlrd 模块（读取 .xls 所必需）' }
+  const result = await runPythonScript(python, XLS_SCRIPT, filePath)
   if (!result.ok) return { ok: false, text: '', reason: `pandas/xlrd 解析失败：${result.error}` }
   return { ok: true, text: result.stdout }
 }
@@ -252,17 +263,17 @@ interface PythonRun { ok: boolean; stdout: string; error: string }
  * 执行 Python 脚本。脚本通过 `-c` 传入，目标路径作为 argv[1]，标准输出即提取的文本。
  * 强制 UTF-8 输出，避免 Windows 控制台默认 GBK 导致中文乱码。
  */
-function runPythonScript(python: string, script: string, filePath: string): PythonRun {
-  const result = spawnSync(python, ['-c', script, filePath], {
-    encoding: 'utf8',
-    timeout: SPAWN_TIMEOUT,
+async function runPythonScript(python: string, script: string, filePath: string): Promise<PythonRun> {
+  const result = await runCommand(python, ['-c', script, filePath], {
+    timeoutMs: SPAWN_TIMEOUT,
     maxBuffer: MAX_BUFFER,
     env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
   })
+  if (result.error !== '') return { ok: false, stdout: '', error: result.error }
   if (result.status !== 0) {
-    return { ok: false, stdout: '', error: summarizePythonError(result.stderr ?? '') }
+    return { ok: false, stdout: '', error: summarizePythonError(result.stderr) }
   }
-  return { ok: true, stdout: (result.stdout ?? '').trim(), error: '' }
+  return { ok: true, stdout: result.stdout.trim(), error: '' }
 }
 
 /**
@@ -411,33 +422,40 @@ export function extractXlsxWithJs(filePath: string): string {
 // ── 外部转换器 ─────────────────────────────────────────────────────────────
 
 /** 用 soffice（LibreOffice）或 pandoc 转换后读取文本。 */
-function tryConverters(filePath: string, kind: 'doc' | 'docx' | 'xls' | 'xlsx'): Attempt {
+async function tryConverters(filePath: string, kind: 'doc' | 'docx' | 'xls' | 'xlsx'): Promise<Attempt> {
   // ① LibreOffice：转成纯文本（doc/docx）或 csv（xls/xlsx）
-  const soffice = findSoffice()
+  const soffice = await findSoffice()
   if (soffice !== undefined) {
-    const converted = convertWithSoffice(soffice, filePath, kind)
+    const converted = await convertWithSoffice(soffice, filePath, kind)
     if (converted.ok) return converted
     if (converted.reason !== undefined) return { ok: false, text: '', reason: converted.reason }
   }
   // ② pandoc：仅支持 docx
   if (kind === 'docx') {
-    const result = spawnSync('pandoc', [filePath, '-t', 'plain'], {
-      encoding: 'utf8', timeout: SPAWN_TIMEOUT, maxBuffer: MAX_BUFFER,
+    const result = await runCommand('pandoc', [filePath, '-t', 'plain'], {
+      timeoutMs: SPAWN_TIMEOUT,
+      maxBuffer: MAX_BUFFER,
     })
-    if (result.status === 0 && (result.stdout ?? '').trim() !== '') {
-      return { ok: true, text: (result.stdout ?? '').trim() }
+    if (result.status === 0 && result.stdout.trim() !== '') {
+      return { ok: true, text: result.stdout.trim() }
     }
   }
   return { ok: false, text: '', reason: '未安装 LibreOffice(soffice) 或 pandoc' }
 }
 
-/** 定位 soffice 可执行文件。 */
-function findSoffice(): string | undefined {
-  const fromPath = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['soffice'], {
-    encoding: 'utf8', timeout: 10_000,
+/** 定位 soffice 可执行文件（结果缓存：未安装时不该每个文件都起一次 where）。 */
+function findSoffice(): Promise<string | undefined> {
+  if (cachedSoffice !== undefined) return cachedSoffice
+  cachedSoffice = probeSoffice()
+  return cachedSoffice
+}
+
+async function probeSoffice(): Promise<string | undefined> {
+  const fromPath = await runCommand(process.platform === 'win32' ? 'where' : 'which', ['soffice'], {
+    timeoutMs: 10_000,
   })
   if (fromPath.status === 0) {
-    const first = (fromPath.stdout ?? '').trim().split(/\r?\n/)[0]
+    const first = fromPath.stdout.trim().split(/\r?\n/)[0]
     if (first !== undefined && first.trim() !== '' && existsSync(first.trim())) return first.trim()
   }
   const candidates = process.platform === 'win32'
@@ -450,10 +468,10 @@ function findSoffice(): string | undefined {
 }
 
 /** 用 soffice 转换到临时目录并读回文本。 */
-function convertWithSoffice(soffice: string, filePath: string, kind: 'doc' | 'docx' | 'xls' | 'xlsx'): Attempt {
+async function convertWithSoffice(soffice: string, filePath: string, kind: 'doc' | 'docx' | 'xls' | 'xlsx'): Promise<Attempt> {
   let workDir: string | undefined
   try {
-    workDir = mkdtempSync(join(tmpdir(), 'dsh-kb-office-'))
+    workDir = await mkdtempAsync(join(tmpdir(), 'dsh-kb-office-'))
     const textMode = kind === 'doc' || kind === 'docx'
     const targetExt = textMode ? 'txt' : 'csv'
     // --headless 避免弹窗；-env:UserInstallation 隔离用户配置，防止已有实例的锁冲突。
@@ -464,11 +482,13 @@ function convertWithSoffice(soffice: string, filePath: string, kind: 'doc' | 'do
       `-env:UserInstallation=file:///${join(workDir, 'profile').replaceAll('\\', '/')}`,
       filePath,
     ]
-    const result = spawnSync(soffice, args, {
-      encoding: 'utf8', timeout: SPAWN_TIMEOUT, maxBuffer: MAX_BUFFER,
+    const result = await runCommand(soffice, args, {
+      timeoutMs: SPAWN_TIMEOUT,
+      maxBuffer: MAX_BUFFER,
     })
+    if (result.error !== '') return { ok: false, text: '', reason: `soffice 转换失败：${result.error}` }
     if (result.status !== 0) {
-      const detail = (result.stderr ?? '').trim().slice(0, 200) || '未知错误'
+      const detail = result.stderr.trim().slice(0, 200) || '未知错误'
       return { ok: false, text: '', reason: `soffice 转换失败：${detail}` }
     }
     // 输出文件名 = 原文件名去掉扩展名 + 目标扩展名。
@@ -483,7 +503,23 @@ function convertWithSoffice(soffice: string, filePath: string, kind: 'doc' | 'do
   } catch (error) {
     return { ok: false, text: '', reason: `soffice 转换异常：${errorMessage(error)}` }
   } finally {
-    if (workDir !== undefined) rmSync(workDir, { recursive: true, force: true })
+    if (workDir !== undefined) await rmAsync(workDir)
+  }
+}
+
+/** 异步建临时目录（避免 rmSync/mkdtempSync 占用宿主事件循环）。 */
+async function mkdtempAsync(prefix: string): Promise<string> {
+  const fsp = await import('node:fs/promises')
+  return fsp.mkdtemp(prefix)
+}
+
+/** 异步删除目录树；失败忽略（临时目录本就是一次性的）。 */
+async function rmAsync(dir: string): Promise<void> {
+  try {
+    const fsp = await import('node:fs/promises')
+    await fsp.rm(dir, { recursive: true, force: true })
+  } catch {
+    // 清理失败不影响解析结果。
   }
 }
 

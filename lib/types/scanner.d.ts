@@ -54,7 +54,7 @@ export interface ScannerOptions {
 export declare class FolderScanner {
     #private;
     constructor(options: ScannerOptions);
-    /** 启动：后台跑首轮扫描 + 注册监听 + 定时兜底。 */
+    /** 启动：延后跑首轮扫描 + 注册监听 + 定时兜底。 */
     start(): void;
     /** 停止：释放监听与定时器。 */
     stop(): void;
@@ -71,5 +71,5 @@ export declare class FolderScanner {
     syncFile(file: ScannedFile): Promise<'added' | 'updated' | 'failed' | 'unchanged'>;
 }
 /** 供上层检查 Python 环境（用于工具/端点的诊断信息）。 */
-export declare function pythonAvailable(pythonPath?: string): boolean;
+export declare function pythonAvailable(pythonPath?: string): Promise<boolean>;
 //# sourceMappingURL=scanner.d.ts.map

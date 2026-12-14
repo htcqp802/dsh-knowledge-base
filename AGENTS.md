@@ -48,11 +48,23 @@ src/
 ```sh
 npm install            # 安装开发依赖（官方 @deepseek-ai 包通过下一步从本机提取）
 npm run prepare:types  # 从本机 DSH 安装包提取官方包的类型（含运行时 JS）
-npm run build          # 类型检查 + esbuild 打包（host 半部 + client bundle）
-npm run typecheck      # 只做类型检查
-npm run bundle         # 跳过类型检查，只打包
+npm run build          # 类型检查 + 生成声明 + esbuild 打包
+npm run typecheck      # 只做类型检查（不产出）
+npm run bundle         # 跳过类型检查与声明生成，只打包
 npm run watch          # 监听模式（仅 host 半部）
+npm test               # 跑 test/ 下全部验证脚本
 ```
+
+`npm run build` 依次产出：
+
+| 产物 | 来源 |
+|---|---|
+| `lib/index.js` | `src/index.ts`（host 工具行，ESM） |
+| `lib/web.js` | `src/web.ts`（Web 端点行，ESM） |
+| `lib/client.js` + `.map` | `src/client/index.ts`（包成 `window.__ModuleLoader__.load({ id, factory })`） |
+| `lib/types/**/*.d.ts` | `tsc --emitDeclarationOnly`（供 `package.json` 的 `types` / `exports[*].types` 指向） |
+
+`lib/` 随仓库提交（CI 直接 `npm publish`，不构建），所以**改完源码必须重新 build 并提交 `lib/`**。
 
 ### 构建链路说明（重要）
 
@@ -78,6 +90,21 @@ DSH_ASAR_PATH=路径 node scripts/fetch-official-types.mjs
 
 `types-stubs/client.d.ts` 存放 `dsh-client-ui-slots` / `dsh-client-runtime` 等
 **纯编译期类型包**的最小声明——它们在 `app.asar` 内不存在，运行时也不需要。
+
+### 部署到 profile（`scripts/deploy.mjs`）
+
+```sh
+node scripts/deploy.mjs                  # 部署到 $DSH_HOME/profiles/desktop
+node scripts/deploy.mjs --profile=web    # 指定 profile
+node scripts/deploy.mjs --dry-run        # 只看会复制什么
+```
+
+把 `package.json` / `cordis.patch.yml` / `lib/` **复制**进 `profiles/<name>/node_modules/dsh-knowledge-base/`。
+
+**必须复制，不能 symlink/junction**：Node 会把 junction 解析成真实路径，插件随后从仓库目录
+向上找 `node_modules`，那里没有官方运行时包（由 profile 提供），插件启动时加载失败。
+
+部署后需**重启 DSH** 才生效。
 
 ## 验证方式（重要：别污染真实环境）
 
@@ -144,17 +171,19 @@ DSH_HOME=$PWD/.dsh-home dsh web --patch dev.cordis.yml --port 3091
 ## 提交前检查清单
 
 - [ ] `npm install && npm run prepare:types` 成功
-- [ ] `npm run build` 通过（类型检查零错误 + 三份产物生成）
+- [ ] `npm run build` 通过（类型检查零错误 + 三份产物 + `lib/types/` 声明）
+- [ ] `npm test` 全部通过
 - [ ] headless 验证：kb_import 导入 → kb_query 检索命中
 - [ ] headless 验证：kb_folder_sync 触发扫描 → kb_folder_status 状态正确
 - [ ] 若改了 scanner/folders：验证增量跳过、更新替换（旧内容清除）、删除差集
 - [ ] 若改了 web.ts：假 `req`/`res` 或 curl 测对应 `/api/kb/*` 端点
 - [ ] 若改了模式逻辑：验证 mirror 模式下 10 个写端点全部 409、只读端点正常、上传模式不启动扫描器
-- [ ] 若改了 kb.ts 的删除/索引：跑 `.test-workspace/test-delete.ts`（级联删除三态 + FTS 一致性）
-- [ ] 若改了 config.ts：跑 `.test-workspace/test-settings.ts`（默认值/夹取/损坏回退/校验）
+- [ ] 若改了 kb.ts 的删除/索引：`test/test-delete.ts` 覆盖（级联删除三态 + FTS 一致性）
+- [ ] 若改了 config.ts：`test/test-settings.ts` 覆盖（默认值/夹取/损坏回退/校验）
 - [ ] 若改了 client：确认 client bundle 进入 boot graph（`curl :3091/ | grep knowledge-base`）
 - [ ] 若改了 client UI：grep 确认无硬编码色值（`#[0-9a-fA-F]{3,8}`）
-- [ ] 不提交 `.dsh-home/`、`.test-workspace/`、`node_modules/`、`.official-src/`
+- [ ] 改完源码后重新 build，并把 `lib/` 一并提交
+- [ ] 不提交 `.dsh-home/`、`.test-workspace/`、`node_modules/`、`.official-src/`、`.acl-repair/`
 
 ## 纯 Node 验证技巧
 
@@ -174,7 +203,9 @@ node --experimental-strip-types 你的测试脚本.ts
 （它同时复制了运行时 `lib/`，所以不需要另写运行时桩）。
 `ctx` 用最小假对象即可：`{ tools: { register }, webServer: { register }, get: () => undefined }`。
 
-### 现有验证脚本（`.test-workspace/`）
+### 现有验证脚本
+
+**`test/`（`npm test` 运行，随仓库提交）**
 
 | 脚本 | 覆盖 |
 |---|---|
@@ -182,6 +213,22 @@ node --experimental-strip-types 你的测试脚本.ts
 | `test-delete.ts` | 级联删除三态、`kb_file` 连带清理、FTS 一致性探测、模式门控（10 写端点 409）、settings/maintenance 端点 |
 | `test-mount.ts` | `apply()` 装配：两种模式下扫描器是否启动、工具级门控、配置化切块生效 |
 | `test-yaml-coop.ts` | YAML Config 与 `config.json` 的协作与优先级 |
+
+**`.test-workspace/`（本地临时验证，gitignore，不随仓库提交）**
+
+这些是文件夹同步与各格式解析的端到端脚本，用 `node --experimental-strip-types` 直接跑
+（`.mjs` 是因为它们不含类型语法；含类型语法的新脚本请用 `.ts`）：
+
+| 脚本 | 覆盖 |
+|---|---|
+| `test-folders.mjs` | 分类推导、忽略规则、配置归一化、目录遍历 |
+| `test-scanner.mjs` | 增量跳过、内容更新替换、删除差集、分类保留、失败隔离 |
+| `test-watch.mjs` | `fs.watch` 实时监听：新增/修改/删除自动跟随 |
+| `test-parse.mjs` | 各格式解析结果（docx/xlsx/csv/真实 .xls） |
+| `test-office.mjs` | Python 路径与内置 JS 兜底路径的一致性 |
+| `test-plugin.mjs` | `apply()` 装配 + 全部工具调用 |
+| `test-web.mjs` | Web 端点（假 `req`/`res`）|
+| `make-fixtures.mjs` / `make-real-fixtures.py` | 生成测试夹具 |
 
 Windows 上 SQLite 句柄释放有延迟，测试脚本里删临时目录可能报 `EBUSY`——那不影响断言结果，
 脚本已用 try/catch 兜住。

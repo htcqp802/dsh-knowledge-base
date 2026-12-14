@@ -13,15 +13,14 @@
  * 大文档按标题/段落切块，每块一条知识条目，检索更精准。
  */
 
-import { readFileSync } from 'node:fs'
 import { extname, basename, join } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { runCommand } from './subproc.ts'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   parseDocx, parseXlsx, parseLegacyDoc, parseLegacyXls,
   type OfficeParseOptions,
 } from './office.ts'
-import { parseCsv } from './csv.ts'
+import { parseDelimited, decodeBuffer, csvBufferToText } from './csv.ts'
 
 export interface Chunk {
   name: string
@@ -61,10 +60,10 @@ export async function readTextFile(filePath: string, options: ParseOptions = {})
     case '.json':
     case '.yml':
     case '.yaml':
-      return readFileSync(filePath, 'utf8')
+      return (await readFile(filePath)).toString('utf8')
     case '.csv':
     case '.tsv':
-      return parseCsv(filePath).text
+      return csvBufferToText(await readFile(filePath), filePath)
     case '.docx':
     case '.docm':
       return parseDocx(filePath, options)
@@ -73,16 +72,18 @@ export async function readTextFile(filePath: string, options: ParseOptions = {})
       return parseXlsx(filePath, options)
     case '.doc': {
       // 老格式：先按扩展名当作 Word 97-2003；若实为 docx（改了扩展名）也能识别。
-      if (looksLikeZip(filePath)) return parseDocx(filePath, options)
+      if (await looksLikeZip(filePath)) return parseDocx(filePath, options)
       return parseLegacyDoc(filePath, options)
     }
     case '.xls': {
-      if (looksLikeZip(filePath)) return parseXlsx(filePath, options)
+      if (await looksLikeZip(filePath)) return parseXlsx(filePath, options)
       return parseLegacyXls(filePath, options)
     }
     case '.pdf': {
-      const viaPdftotext = run('pdftotext', [filePath, '-'])
-      if (viaPdftotext.ok) return viaPdftotext.stdout
+      if (await hasPdftotext()) {
+        const viaPdftotext = await runCommand('pdftotext', [filePath, '-'], { timeoutMs: 30_000 })
+        if (viaPdftotext.status === 0 && viaPdftotext.stdout !== '') return viaPdftotext.stdout
+      }
       try {
         return await extractPdfWithPdfjs(filePath)
       } catch (error) {
@@ -95,14 +96,42 @@ export async function readTextFile(filePath: string, options: ParseOptions = {})
   }
 }
 
+/** 异步读文件（宿主进程内不做同步 IO）。 */
+async function readFile(filePath: string): Promise<Buffer> {
+  const fsp = await import('node:fs/promises')
+  return fsp.readFile(filePath)
+}
+
+/**
+ * pdftotext 是否可用（结果缓存）。
+ *
+ * 多数环境没装 poppler：旧实现每个 PDF 都同步 spawn 一次注定失败的探测，
+ * 既拖慢扫描又冻结事件循环，故这里探测一次并记住结论。
+ */
+let cachedPdftotext: Promise<boolean> | undefined
+function hasPdftotext(): Promise<boolean> {
+  if (cachedPdftotext !== undefined) return cachedPdftotext
+  cachedPdftotext = runCommand(process.platform === 'win32' ? 'where' : 'which', ['pdftotext'], {
+    timeoutMs: 10_000,
+  }).then(result => result.status === 0)
+  return cachedPdftotext
+}
+
 /** 文件头是否为 zip（PK\x03\x04）——用于识别"扩展名是 .doc/.xls 但实为 OOXML"的文件。 */
-function looksLikeZip(filePath: string): boolean {
+async function looksLikeZip(filePath: string): Promise<boolean> {
+  let handle: import('node:fs/promises').FileHandle | undefined
   try {
-    const head = readFileSync(filePath, { flag: 'r' }).subarray(0, 4)
-    return head.length === 4 && head[0] === 0x50 && head[1] === 0x4b &&
-      (head[2] === 0x03 || head[2] === 0x05 || head[2] === 0x07)
+    const fsp = await import('node:fs/promises')
+    handle = await fsp.open(filePath, 'r')
+    const buffer = Buffer.alloc(4)
+    const { bytesRead } = await handle.read(buffer, 0, 4, 0)
+    return bytesRead === 4 && buffer[0] === 0x50 && buffer[1] === 0x4b &&
+      (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07)
   } catch {
     return false
+  } finally {
+    // Windows 上句柄不关会拖住后续删除/重命名（扫描器要反复读同一批文件）。
+    await handle?.close().catch(() => undefined)
   }
 }
 
@@ -112,7 +141,7 @@ async function extractPdfWithPdfjs(filePath: string): Promise<string> {
   // 提供最小 polyfill（覆盖构造/属性同步/translate/scale/rotate/multiply/inverse/transformPoint）。
   installPdfjsPolyfills()
   const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
-  const data = new Uint8Array(readFileSync(filePath))
+  const data = new Uint8Array(await readFile(filePath))
   const loadingTask = getDocument({
     data,
     // node 下 cmaps/字体通过 file:// URL 提供给 pdfjs（内置资源，无需网络）。
@@ -334,22 +363,6 @@ export function suggestCategory(filePath: string, text: string, categories: read
 function firstMeaningfulLine(body: string): string {
   const line = body.split('\n').find((l) => l.trim() !== '')
   return (line ?? '未命名片段').trim().slice(0, 60)
-}
-
-interface RunResult {
-  ok: boolean
-  stdout: string
-}
-
-/** 运行外部命令并捕获 stdout（静默失败）。 */
-function run(cmd: string, args: readonly string[]): RunResult {
-  try {
-    const result = spawnSync(cmd, [...args], { encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })
-    if (result.status === 0) return { ok: true, stdout: result.stdout ?? '' }
-    return { ok: false, stdout: '' }
-  } catch {
-    return { ok: false, stdout: '' }
-  }
 }
 
 /**

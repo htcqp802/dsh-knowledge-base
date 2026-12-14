@@ -24,13 +24,24 @@ import {
 } from './folders.ts'
 import {
   replaceFileEntries, upsertFileState, deleteFile, deleteFileState,
-  listFileStates, getFileCategory,
+  listFileStates, getFileState, getFileCategory, setSyncStatus, type KbFileRow,
 } from './kb.ts'
 import { parseDocument } from './parse.ts'
 import { detectPython } from './office.ts'
 
 /** 防抖窗口（毫秒）：编辑器保存常常在短时间内触发多次事件。 */
 const DEBOUNCE_MS = 500
+/**
+ * 首轮扫描的启动延迟（毫秒）。
+ *
+ * 核心修复是把外部进程从 spawnSync 改成异步 spawn（见 subproc.ts）——解析期间
+ * 事件循环不再被冻结。这里再留一个小延迟，让宿主把当前这一 tick 的装配工作
+ * （插件加载、索引初始化）跑完再开始扫描，避免首轮扫描挤在启动阶段里。
+ * 取 250ms：足够越过同步启动阶段，又远小于测试与用户可感知的等待窗口。
+ */
+const STARTUP_DELAY_MS = 250
+/** 每处理多少个文件发布一次同步进度（兼顾实时性与 SQLite 写频）。 */
+const PROGRESS_EVERY = 5
 /** 单文件解析失败后的重试间隔（毫秒）：避免每次扫描都重复解析损坏文件。 */
 const ERROR_RETRY_MS = 5 * 60 * 1000
 
@@ -80,6 +91,8 @@ export class FolderScanner {
   #pendingPaths = new Map<string, Set<string>>()
   /** 定时兜底扫描句柄。 */
   #rescanTimer: ReturnType<typeof setInterval> | undefined
+  /** 首轮扫描的启动延迟句柄（dispose 时需清掉，避免停止后才开扫）。 */
+  #startupTimer: ReturnType<typeof setTimeout> | undefined
   /** 正在同步时的互斥标记：避免监听与定时扫描并发重入。 */
   #running = false
   /** 是否有待补跑（运行期间又收到同步请求）。 */
@@ -96,16 +109,23 @@ export class FolderScanner {
     this.#logger = options.logger ?? ((message) => console.log(`[knowledge-base] ${message}`))
   }
 
-  /** 启动：后台跑首轮扫描 + 注册监听 + 定时兜底。 */
+  /** 启动：延后跑首轮扫描 + 注册监听 + 定时兜底。 */
   start(): void {
     if (this.#folders.length === 0) {
       this.#logger('未配置监控目录（config.folders），跳过文件夹同步')
       return
     }
-    // 首轮扫描异步进行，不阻塞 DSH 启动。
-    void this.syncAll().catch((error) => {
-      this.#logger(`首次扫描失败：${errorMessage(error)}`)
-    })
+    // 首轮扫描推迟到宿主启动完成之后再跑。
+    // 直接在此处开跑会和 DSH 的插件装配、会话/工作区索引抢同一个事件循环，
+    // 表现是 GUI 启动后短暂"取不到数据"（会话列表为空）。
+    const bootDelay = setTimeout(() => {
+      this.#startupTimer = undefined
+      void this.syncAll().catch((error) => {
+        this.#logger(`首次扫描失败：${errorMessage(error)}`)
+      })
+    }, STARTUP_DELAY_MS)
+    bootDelay.unref?.()
+    this.#startupTimer = bootDelay
     if (this.#sync.watch) this.#startWatching()
     if (this.#sync.rescanMinutes > 0) {
       const intervalMs = this.#sync.rescanMinutes * 60 * 1000
@@ -122,6 +142,10 @@ export class FolderScanner {
   /** 停止：释放监听与定时器。 */
   stop(): void {
     this.#stopped = true
+    if (this.#startupTimer !== undefined) {
+      clearTimeout(this.#startupTimer)
+      this.#startupTimer = undefined
+    }
     for (const watcher of this.#watchers.values()) {
       try {
         watcher.close()
@@ -149,14 +173,36 @@ export class FolderScanner {
     this.#running = true
     const started = Date.now()
     const summary = emptySummary()
+    // 本轮原因文案（供 UI 进度提示区分"启动/定时/手动"）。
+    const reason = options.reason ?? '启动扫描'
+    const publish = (over: Partial<{ total: number; done: number; finished: boolean }> = {}) => {
+      setSyncStatus(this.#db, {
+        running: over.finished !== true,
+        reason,
+        total: over.total ?? lastTotal,
+        done: over.done ?? lastDone,
+        added: summary.added,
+        updated: summary.updated,
+        failed: summary.failed,
+        startedAt: started,
+        finishedAt: over.finished === true ? Date.now() : null,
+      })
+    }
+    let lastTotal = 0
+    let lastDone = 0
+    // 开跑即发布 running，让刚切到映射模式的前端能立刻显示"正在同步"。
+    publish()
     try {
       const result = scanFolders(this.#folders, this.#sync)
       summary.scanned = result.files.length + result.skipped.length
       summary.skipped = result.skipped.length
+      lastTotal = result.files.length
+      publish({ total: lastTotal, done: 0 })
 
       // 已有状态：source → { mtime, size, status, updatedAt }
       const previous = new Map(listFileStates(this.#db).map((row) => [row.source, row]))
       const seen = new Set<string>()
+      let done = 0
 
       for (const file of result.files) {
         seen.add(file.source)
@@ -165,12 +211,16 @@ export class FolderScanner {
         if (prev !== undefined && prev.mtimeMs === file.mtimeMs && prev.size === file.size) {
           if (prev.status === 'ok') {
             summary.unchanged++
+            done++
+            if (done % PROGRESS_EVERY === 0) publish({ done })
             continue
           }
           // 上次失败：按重试间隔判断是否再试。
           if (prev.status === 'error' && !shouldRetry(prev.updatedAt)) {
             summary.unchanged++
             summary.problems.push({ source: file.source, status: prev.status, message: prev.message ?? '' })
+            done++
+            if (done % PROGRESS_EVERY === 0) publish({ done })
             continue
           }
         }
@@ -182,7 +232,11 @@ export class FolderScanner {
           const state = this.#readState(file.source)
           summary.problems.push({ source: file.source, status: 'error', message: state?.message ?? '未知错误' })
         }
+        done++
+        // 每处理 PROGRESS_EVERY 个文件发布一次进度（避免高频小写入）。
+        if (done % PROGRESS_EVERY === 0) publish({ done })
       }
+      lastDone = done
 
       // 记录被跳过的条目（不支持的格式/超限），让 UI 能看到原因。
       for (const skip of result.skipped) {
@@ -222,7 +276,6 @@ export class FolderScanner {
       }
 
       summary.elapsedMs = Date.now() - started
-      const reason = options.reason ?? '启动扫描'
       this.#logger(
         `${reason}完成：共 ${summary.scanned} 个文件，新增 ${summary.added}，更新 ${summary.updated}，` +
         `未变 ${summary.unchanged}，跳过 ${summary.skipped}，失败 ${summary.failed}，清理 ${summary.removed}` +
@@ -231,6 +284,8 @@ export class FolderScanner {
       return summary
     } finally {
       this.#running = false
+      // 无论成功还是抛异常都收尾，把 running 置回 false；done 拉到 total 表示本轮结束。
+      publish({ finished: true, done: lastTotal })
       // 运行期间收到过请求 → 补跑一轮。
       if (this.#pendingRun && !this.#stopped) {
         this.#pendingRun = false
@@ -305,8 +360,10 @@ export class FolderScanner {
   }
 
   /** 读取单文件状态。 */
-  #readState(source: string): { mtimeMs: number; size: number; status: string; message: string | null; updatedAt: string } | undefined {
-    return listFileStates(this.#db).find((row) => row.source === source)
+  #readState(source: string): KbFileRow | undefined {
+    // 必须按 source 单行查：listFileStates 是全表扫描，
+    // 每个文件都调一次会让一轮扫描退化成 O(n²)。
+    return getFileState(this.#db, source)
   }
 
   /** 把磁盘绝对路径映射回 (source, rootLabel, relPath)。 */
@@ -454,6 +511,6 @@ function errorMessage(error: unknown): string {
 }
 
 /** 供上层检查 Python 环境（用于工具/端点的诊断信息）。 */
-export function pythonAvailable(pythonPath?: string): boolean {
-  return detectPython(pythonPath) !== undefined
+export async function pythonAvailable(pythonPath?: string): Promise<boolean> {
+  return await detectPython(pythonPath) !== undefined
 }

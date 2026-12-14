@@ -69,6 +69,55 @@ interface FoldersPayload {
   modeNote?: string
 }
 
+/** 目录树节点（/api/kb/tree，后端 buildTree 的镜像）。 */
+interface TreeFile {
+  type: 'file'
+  name: string
+  /** 磁盘相对路径（相对监控根，`/` 分隔）。 */
+  relPath: string
+  /** kb 条目的 source（label/相对路径），点开时按它取切块。 */
+  source: string
+  chunks: number
+  summary: string
+}
+
+interface TreeDir {
+  type: 'dir'
+  name: string
+  relPath: string
+  children: TreeNode[]
+  /** 其下文件总数（含子目录）。 */
+  fileCount: number
+}
+
+type TreeNode = TreeDir | TreeFile
+
+/** /api/kb/tree 返回体。 */
+interface TreePayload {
+  mode: string
+  folders: Array<{ label: string; path: string }>
+  tree: TreeNode[]
+}
+
+/** 扫描进度（/api/kb/sync-status）。 */
+interface SyncStatusPayload {
+  mode: string
+  running: boolean
+  status: {
+    running: boolean
+    reason: string
+    total: number
+    done: number
+    added: number
+    updated: number
+    failed: number
+    startedAt: number
+    finishedAt: number | null
+  } | null
+  files: number
+  entries: number
+}
+
 /** 使用模式（/api/kb/settings）。 */
 type KbMode = 'upload' | 'mirror'
 
@@ -112,6 +161,99 @@ type Collapsed = Set<string> | null
  * 全部颜色 / 圆角 / 阴影走 DSH 主题 token（`--dsw-alias-*`、`--dsw-radius-*`、
  * `--dsw-shadow-*`），随 light / dark 与「跟随系统」自动切换；不再写死色值。
  */
+
+// ── 目录树（映射模式）样式与渲染组件 ──────────────────────────────────
+
+const treeRow: React.CSSProperties = {
+  display: 'flex', alignItems: 'center', gap: 7, padding: '5px 8px',
+  borderRadius: 'var(--dsw-radius-sm)', fontSize: 13, cursor: 'pointer',
+  userSelect: 'none',
+}
+
+const treeChevron: React.CSSProperties = {
+  width: 14, flexShrink: 0, fontSize: 10, color: 'var(--dsw-alias-label-tertiary)',
+  textAlign: 'center', display: 'inline-block',
+}
+
+const treeName: React.CSSProperties = {
+  minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+}
+
+const treeCount: React.CSSProperties = {
+  fontSize: 11, color: 'var(--dsw-alias-label-tertiary)', flexShrink: 0, marginLeft: 4,
+}
+
+/** 缩进：每层 18px。 */
+function treeIndent(depth: number): React.CSSProperties {
+  return { paddingLeft: 8 + depth * 18 }
+}
+
+/** 目录树节点（递归渲染）。点击目录展开/收起，点击文件选中查看切块。 */
+function TreeBranch(props: {
+  nodes: TreeNode[]
+  depth: number
+  expanded: Set<string>
+  selected: string | null
+  onToggle: (relPath: string) => void
+  onSelect: (source: string) => void
+}): ReactNode {
+  const { nodes, depth, expanded, selected, onToggle, onSelect } = props
+  return (
+    <>
+      {nodes.map((node) => (
+        node.type === 'dir' ? (
+          <div key={`d:${node.relPath}`}>
+            <div
+              style={{ ...treeRow, ...treeIndent(depth) }}
+              onClick={() => onToggle(node.relPath)}
+              onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)' }}
+              onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent' }}
+            >
+              <span style={treeChevron}>{expanded.has(node.relPath) ? '▾' : '▸'}</span>
+              <span style={{ flexShrink: 0, fontSize: 13 }}>📁</span>
+              <span style={{ ...treeName, fontWeight: 600 }} title={node.relPath}>{node.name}</span>
+              <span style={treeCount}>{node.fileCount}</span>
+            </div>
+            {expanded.has(node.relPath) && node.children.length > 0 && (
+              <TreeBranch
+                nodes={node.children}
+                depth={depth + 1}
+                expanded={expanded}
+                selected={selected}
+                onToggle={onToggle}
+                onSelect={onSelect}
+              />
+            )}
+          </div>
+        ) : (
+          <div
+            key={`f:${node.source}`}
+            style={{
+              ...treeRow, ...treeIndent(depth),
+              background: selected === node.source ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
+              borderLeft: selected === node.source
+                ? '2px solid var(--dsw-alias-border-selected)'
+                : '2px solid transparent',
+            }}
+            onClick={() => onSelect(node.source)}
+            title={node.summary || node.relPath}
+            onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--dsw-alias-interactive-bg-hover)' }}
+            onMouseLeave={(e) => {
+              e.currentTarget.style.background = selected === node.source
+                ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent'
+            }}
+          >
+            <span style={treeChevron} />
+            <span style={{ flexShrink: 0, fontSize: 13 }}>📄</span>
+            <span style={treeName}>{node.name}</span>
+            <span style={{ ...meta, flex: 'none' }}>{node.chunks} 块</span>
+          </div>
+        )
+      ))}
+    </>
+  )
+}
+
 const card: React.CSSProperties = {
   border: '.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-lg)',
   padding: '14px 16px', background: 'var(--dsw-alias-card-fill)',
@@ -198,6 +340,7 @@ const primaryButton: React.CSSProperties = {
  */
 const panelCss = `
 .kb-panel input::placeholder { color: var(--dsw-alias-label-tertiary); opacity: 1 }
+@keyframes kb-spin { to { transform: rotate(360deg) } }
 `
 
 async function postJson<T>(url: string, body: unknown): Promise<T> {
@@ -309,9 +452,22 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
   const [showProblems, setShowProblems] = useState(false)
   // 使用模式：upload（默认，内容可编辑）/ mirror（映射磁盘，只读）
   const [mode, setMode] = useState<KbMode>('upload')
+  // 映射模式的目录树（/api/kb/tree）与其展开/选中状态。
+  const [treeNodes, setTreeNodes] = useState<TreeNode[]>([])
+  const [treeLoading, setTreeLoading] = useState(true)
+  // 已展开目录的 relPath 集合；null = 未初始化（首次拿到树时自动展开顶层）。
+  const [expandedDirs, setExpandedDirs] = useState<Set<string> | null>(null)
+  const [selectedFile, setSelectedFile] = useState<string | null>(null)
+  // 树里点开文件的切块（source → 条目）：按需从 /api/kb/tree?source= 懒加载。
+  const [treeChunks, setTreeChunks] = useState<Record<string, KbEntry[]>>({})
+  const [treeChunksLoading, setTreeChunksLoading] = useState(false)
+  // 扫描进度（用于"切换模式后首次加载"提示）。
+  const [syncStatus, setSyncStatus] = useState<SyncStatusPayload | null>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const editInput = useRef<HTMLInputElement>(null)
   const createInput = useRef<HTMLInputElement>(null)
+  // 已懒加载过切块的文件 source（避免重复请求，不触发重渲染）。
+  const loadedSources = useRef<Set<string>>(new Set())
 
   /** 映射模式下所有写操作入口都应隐藏/禁用。 */
   const readOnly = mode === 'mirror'
@@ -338,6 +494,38 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
     }
   }, [])
 
+  /** 拉取目录树（映射模式）。只读端点，不触发扫描。 */
+  const refreshTree = useCallback(async () => {
+    try {
+      const data = await getJson<TreePayload>('/api/kb/tree')
+      setTreeNodes(data.tree)
+      // 首次拿到树：默认展开所有监控根（顶层目录），下级保持收起。
+      setExpandedDirs((prev) => {
+        if (prev !== null) return prev
+        return new Set(data.tree.map((n) => n.relPath))
+      })
+      setTreeLoading(false)
+      return data
+    } catch (error) {
+      console.debug('knowledge-base: tree unavailable', error)
+      setTreeLoading(false)
+      return null
+    }
+  }, [])
+
+  /** 拉取扫描进度。 */
+  const refreshSyncStatus = useCallback(async () => {
+    try {
+      const data = await getJson<SyncStatusPayload>('/api/kb/sync-status')
+      setSyncStatus(data)
+      if (data.mode === 'mirror' || data.mode === 'upload') setMode(data.mode)
+      return data
+    } catch (error) {
+      console.debug('knowledge-base: sync-status unavailable', error)
+      return null
+    }
+  }, [])
+
   /** 拉取使用模式（/api/kb/settings）。端点缺失时保持默认 upload。 */
   const refreshMode = useCallback(async () => {
     try {
@@ -352,6 +540,36 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
   useEffect(() => { void refresh() }, [refresh])
   useEffect(() => { void refreshFolders() }, [refreshFolders])
   useEffect(() => { void refreshMode() }, [refreshMode])
+  useEffect(() => { void refreshSyncStatus() }, [refreshSyncStatus])
+
+  // 模式确定后再拉目录树（映射模式才用得到）。
+  useEffect(() => {
+    if (mode === 'mirror') void refreshTree()
+  }, [mode, refreshTree])
+
+  // 同步进行中 → 轮询进度并随扫描推进刷新树与列表，直到 running 结束。
+  // 这正是"切到映射模式首次加载会卡一下"的解法：不白屏空等，而是显示进度并增量填充。
+  const syncRunning = mode === 'mirror' && (syncStatus?.running ?? false)
+  useEffect(() => {
+    if (!syncRunning) return
+    const timer = setInterval(() => {
+      void refreshSyncStatus()
+      void refreshTree()
+      void refresh()
+    }, 1200)
+    return () => clearInterval(timer)
+  }, [syncRunning, refreshSyncStatus, refreshTree, refresh])
+
+  // 同步从"进行中"转为"完成"的瞬间补刷一次，确保最后一批入库文件出现在树里。
+  const wasSyncRunning = useRef(false)
+  useEffect(() => {
+    if (wasSyncRunning.current && !syncRunning && mode === 'mirror') {
+      void refreshTree()
+      void refresh()
+      void refreshFolders()
+    }
+    wasSyncRunning.current = syncRunning
+  }, [syncRunning, mode, refreshTree, refresh, refreshFolders])
 
   /** 手动触发一次重扫（全量）。 */
   const rescanFolders = useCallback(async () => {
@@ -372,12 +590,14 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
       }
       await refresh()
       await refreshFolders()
+      await refreshTree()
+      await refreshSyncStatus()
     } catch (error) {
       window.alert(`同步失败：${error instanceof Error ? error.message : String(error)}`)
     } finally {
       setRescanning(false)
     }
-  }, [refresh, refreshFolders])
+  }, [refresh, refreshFolders, refreshTree, refreshSyncStatus])
 
   // 编辑框自动聚焦。
   useEffect(() => {
@@ -573,6 +793,36 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
     })
   }, [])
 
+  /** 展开/收起目录树里的某个目录。 */
+  const toggleDir = useCallback((relPath: string) => {
+    setExpandedDirs((prev) => {
+      const next = new Set(prev ?? [])
+      if (next.has(relPath)) next.delete(relPath)
+      else next.add(relPath)
+      return next
+    })
+  }, [])
+
+  /**
+   * 点开树里的文件 → 懒加载其切块（不依赖前端已加载的全量 entries）。
+   * 已缓存则直接选中，不重复请求。
+   */
+  const selectTreeFile = useCallback(async (source: string) => {
+    setSelectedFile(source)
+    if (loadedSources.current.has(source)) return
+    setTreeChunksLoading(true)
+    try {
+      const data = await getJson<{ chunks: KbEntry[] }>(`/api/kb/tree?source=${encodeURIComponent(source)}`)
+      loadedSources.current.add(source)
+      setTreeChunks((prev) => ({ ...prev, [source]: data.chunks }))
+    } catch (error) {
+      console.error('knowledge-base: tree chunks failed', error)
+      setTreeChunks((prev) => ({ ...prev, [source]: [] }))
+    } finally {
+      setTreeChunksLoading(false)
+    }
+  }, [])
+
   /** 删除整个文件（该文件所有条目）。 */
   const deleteFile = useCallback(async (source: string) => {
     if (!window.confirm(`删除文件「${source}」？其所有条目将一并删除。`)) return
@@ -634,6 +884,14 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
     ? entries.filter((e) => e.category === view.category)
     : []
   const isRoot = view.kind === 'root'
+
+  /** 同步进度条宽度：total 已知按百分比，未知给一个示意性的半程填充。 */
+  const syncProgressWidth = (): string => {
+    const st = syncStatus?.status
+    if (st === null || st === undefined || st.total <= 0) return '35%'
+    const pct = Math.min(100, Math.round((st.done / st.total) * 100))
+    return `${Math.max(4, pct)}%`
+  }
 
   // 与聊天输入框同宽：复用 DSH 的 --dsh-chat-content-width 变量，居中。
   return (
@@ -877,6 +1135,128 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
       <div style={card}>
         {searchResults === null ? (
           <>
+            {/* ── 映射模式：按磁盘目录结构展示为可折叠树 ── */}
+            {readOnly ? (
+              <>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>目录结构</span>
+                  <span style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)' }}>
+                    点目录展开/收起，点文件查看切块
+                  </span>
+                  <button style={{ ...smallBtn, marginLeft: 'auto' }} onClick={() => void refreshTree()}>
+                    ↻ 刷新
+                  </button>
+                </div>
+
+                {/* 同步进行中横幅：切到映射模式后首轮扫描在后台跑，这里给出进度而非白屏空等。 */}
+                {syncRunning && (
+                  <div style={{
+                    display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
+                    padding: '9px 12px', marginBottom: 10, borderRadius: 'var(--dsw-radius-sm)',
+                    background: 'var(--dsw-alias-state-warning-tertiary)',
+                    border: '.5px solid var(--dsw-alias-state-warning-primary)',
+                    fontSize: 12.5, color: 'var(--dsw-alias-state-warning-primary)',
+                  }}>
+                    <span style={{ animation: 'kb-spin 1s linear infinite', display: 'inline-block' }}>⟳</span>
+                    <span style={{ fontWeight: 600 }}>
+                      正在同步{syncStatus?.status?.reason ? `（${syncStatus.status.reason}）` : ''}…
+                    </span>
+                    <span style={{ color: 'var(--dsw-alias-label-secondary)' }}>
+                      {(() => {
+                        const st = syncStatus?.status
+                        if (st === null || st === undefined) return `已入库 ${syncStatus?.files ?? 0} 个文件`
+                        if (st.total > 0) return `${st.done}/${st.total} 个文件 · 新增 ${st.added} · 更新 ${st.updated}${st.failed > 0 ? ` · 失败 ${st.failed}` : ''}`
+                        return `已入库 ${syncStatus?.files ?? 0} 个文件`
+                      })()}
+                    </span>
+                    {/* 进度条（total 已知时按百分比，未知时不确定动画） */}
+                    <span style={{
+                      flex: '1 1 120px', minWidth: 80, height: 6, borderRadius: 999,
+                      background: 'var(--dsw-alias-border-l2)', overflow: 'hidden', position: 'relative',
+                    }}>
+                      <span style={{
+                        position: 'absolute', inset: 0, width: syncProgressWidth(),
+                        background: 'var(--dsw-alias-state-warning-primary)', borderRadius: 999,
+                        transition: 'width .3s',
+                      }} />
+                    </span>
+                  </div>
+                )}
+
+                {/* 首次加载骨架：切到映射模式后 tree 正在拉取 */}
+                {treeLoading && treeNodes.length === 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {[0, 1, 2, 3].map((i) => (
+                      <div key={i} style={{ ...treeRow, ...treeIndent(0), background: 'var(--dsw-alias-fill-l1)', opacity: 0.6 }}>
+                        <span style={treeChevron}>▸</span>
+                        <span style={{ ...treeName, height: 13, background: 'var(--dsw-alias-border-l2)', borderRadius: 4, width: `${120 - i * 18}px` }} />
+                      </div>
+                    ))}
+                    <p style={{ ...sub, margin: '8px 0 0' }}>正在读取目录结构…</p>
+                  </div>
+                )}
+
+                {/* 已同步出内容：渲染树 */}
+                {!treeLoading && treeNodes.length > 0 && (
+                  <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+                    <div style={{ flex: '1 1 280px', minWidth: 240, maxHeight: '58vh', overflowY: 'auto' }}>
+                      <TreeBranch
+                        nodes={treeNodes}
+                        depth={0}
+                        expanded={expandedDirs ?? new Set()}
+                        selected={selectedFile}
+                        onToggle={toggleDir}
+                        onSelect={(source) => void selectTreeFile(source)}
+                      />
+                    </div>
+                    {/* 右栏：选中文件的切块条目 */}
+                    <div style={{ flex: '1 1 320px', minWidth: 260, borderLeft: '.5px solid var(--dsw-alias-border-l1)', paddingLeft: 14 }}>
+                      {selectedFile === null ? (
+                        <p style={{ ...sub, paddingTop: 6 }}>从左侧选择一个文件查看其内容条目。</p>
+                      ) : treeChunksLoading && treeChunks[selectedFile] === undefined ? (
+                        <p style={{ ...sub, paddingTop: 6 }}>加载切块中…</p>
+                      ) : (
+                        <>
+                          <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6, wordBreak: 'break-all' }}>
+                            📄 {selectedFile}
+                          </div>
+                          {(treeChunks[selectedFile] ?? []).length === 0 ? (
+                            <p style={{ ...sub }}>该文件没有可显示的条目。</p>
+                          ) : (
+                            (treeChunks[selectedFile] ?? []).map((entry) => (
+                              <div key={entry.id} style={{ ...row, cursor: 'default', padding: '8px 0', borderBottom: '1px solid var(--dsw-alias-border-l1)', borderRadius: 0 }}>
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+                                    <span style={{ fontWeight: 500, color: 'var(--dsw-alias-label-primary)', flex: '0 1 auto', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                      {entry.name}
+                                    </span>
+                                    {entry.tags.map((tag) => (
+                                      <span key={tag} style={{ display: 'inline-block', fontSize: 11, color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-markdown-tag)', borderRadius: 999, padding: '1px 8px', flexShrink: 0 }}>{tag}</span>
+                                    ))}
+                                  </div>
+                                  <div style={{ fontSize: 11.5, color: 'var(--dsw-alias-label-tertiary)', marginTop: 3, overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}>
+                                    {entry.summary}
+                                  </div>
+                                </div>
+                              </div>
+                            ))
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* 没有配置目录 / 未同步出文件 */}
+                {!treeLoading && treeNodes.length === 0 && (
+                  <p style={{ ...sub, padding: '8px 0' }}>
+                    知识库为空：请检查监控目录是否已配置并同步。
+                    {syncRunning ? '（正在同步中，稍候会自动出现）' : ''}
+                  </p>
+                )}
+              </>
+            ) : (
+              <>
             {/* 面包屑 + 返回（根视图无面包屑） */}
             <div style={breadcrumb}>
               {!isRoot && <button style={backBtn} onClick={() => setView({ kind: 'root' })}>← 上一级</button>}
@@ -1067,6 +1447,8 @@ export function KnowledgePanel(_props: ConvViewProps): ReactNode {
                       )
                     })}
                   </div>
+            )}
+              </>
             )}
           </>
         ) : (

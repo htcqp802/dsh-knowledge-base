@@ -33,8 +33,12 @@ export declare function sheetsToText(sheets: ReadonlyArray<{
     name: string;
     rows: string[][];
 }>): string;
-/** 探测可用的 Python 解释器（结果缓存）。 */
-export declare function detectPython(userPath?: string): string | undefined;
+/**
+ * 探测可用的 Python 解释器（结果缓存，并发共享同一次探测）。
+ *
+ * 必须异步：起 Python 进程要 1~2 秒，同步版会冻结宿主事件循环。
+ */
+export declare function detectPython(userPath?: string): Promise<string | undefined>;
 /** docx：解 zip 读 XML 还原标题/段落/表格。 */
 export declare function extractDocxWithJs(filePath: string): string;
 /** xlsx：解 zip 读 XML 还原工作表表格。 */

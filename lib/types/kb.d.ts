@@ -119,6 +119,40 @@ export declare function getCustomCategories(db: DatabaseSync): string[];
 export declare function addCategory(db: DatabaseSync, name: string): boolean;
 /** 删除空目录。若目录下有条目返回 false（拒绝删除）。 */
 export declare function removeCategory(db: DatabaseSync, name: string): boolean;
+/**
+ * ── 通用 meta 读写 ──────────────────────────────────────────────────────
+ * meta 表是 key/value 文本存储。这里提供通用出口，供跨插件行共享状态
+ * （host 工具行写、web 端点行读——两行各持一个连接，但指向同一个 SQLite 文件）。
+ */
+export declare function getMeta(db: DatabaseSync, key: string): string | undefined;
+export declare function setMeta(db: DatabaseSync, key: string, value: string): void;
+/** 一轮同步的进度快照。 */
+export interface SyncStatus {
+    /** 是否有同步正在进行。 */
+    running: boolean;
+    /** 触发原因（启动扫描 / 定时兜底 / 手动同步…）。 */
+    reason: string;
+    /** 本轮预计文件总数（未知时为 0）。 */
+    total: number;
+    /** 已处理文件数。 */
+    done: number;
+    /** 新增/更新/失败计数（供进度文案）。 */
+    added: number;
+    updated: number;
+    failed: number;
+    /** 本轮开始与结束时间戳（毫秒）。 */
+    startedAt: number;
+    finishedAt: number | null;
+}
+/** 写入同步进度（host 行调用）。 */
+export declare function setSyncStatus(db: DatabaseSync, status: SyncStatus): void;
+/**
+ * 读取同步进度（web 行调用）。
+ *
+ * 兜底：meta 里没有记录、或记录陈旧（超过 staleMs 仍是 running，多半是宿主
+ * 被强杀留下的脏值）→ 返回 null，让 UI 不显示"同步中"。
+ */
+export declare function getSyncStatus(db: DatabaseSync, staleMs?: number): SyncStatus | null;
 /** 分类删除（含级联）的三种结果。 */
 export type DeleteCategoryResult = {
     status: 'deleted';
