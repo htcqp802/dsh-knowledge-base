@@ -1,7 +1,7 @@
 /**
  * dsh-knowledge-base — SQLite 知识库核心（通用）。
  *
- * 数据文件：$DSH_HOME/knowledge-base/kb.sqlite（默认 ~/.dsh/knowledge-base/kb.sqlite）。
+ * 数据文件：默认 $DSH_HOME/knowledge-base/kb.sqlite，可由配置的 dbPath 覆盖。
  *
  * 表结构：
  *   kb(id, category, name, summary, payload, tags, source, updated_at)
@@ -10,17 +10,34 @@
  *   - source    来源文件（同名重新导入 = 覆盖更新，upsert 语义）
  *   - updated_at 更新时间戳
  *
+ *   kb_file(source, root_label, rel_path, mtime_ms, size, status, message, chunks, updated_at)
+ *   - 文件级同步状态：记录每个被扫描文件的 mtime/size，用于增量判断与失败留存。
+ *   - source 与 kb.source 一致；删除文件时两表同步清理。
+ *
  * 本模块无任何行业绑定数据；示例/行业数据由上层导入。
  */
 
 import { DatabaseSync } from 'node:sqlite'
 import { homedir } from 'node:os'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, statSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { SETTINGS_DEFAULTS, type KbSettings } from './config.ts'
+
+/** 打开数据库时的运行参数（来自共享配置）。 */
+export interface KbRuntimeOptions {
+  /** 数据库文件绝对路径；空/未提供则用默认位置。 */
+  dbPath?: string
+  /** 列表条数上限。 */
+  listLimit?: number
+  /** 检索条数上限。 */
+  searchLimit?: number
+}
 
 export interface KbSearchArgs {
   query: string
   category?: string
+  /** 检索结果条数上限（覆盖打开时的默认值）。 */
+  limit?: number
 }
 
 export interface KbRow {
@@ -34,6 +51,20 @@ export interface KbRow {
   updatedAt: string
 }
 
+/** 文件同步状态（kb_file 表的一行）。 */
+export interface KbFileRow {
+  source: string
+  rootLabel: string
+  relPath: string
+  mtimeMs: number
+  size: number
+  /** ok = 已入库；skipped = 主动跳过；error = 解析失败。 */
+  status: 'ok' | 'skipped' | 'error'
+  message: string | null
+  chunks: number
+  updatedAt: string
+}
+
 export interface KbEntryInput {
   category: string
   name: string
@@ -43,14 +74,19 @@ export interface KbEntryInput {
   source?: string
 }
 
-/** 知识库根目录。 */
+/** 知识库根目录（配置、inbox 临时目录、默认数据库所在）。 */
 export function kbRoot(): string {
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
   return join(home, 'knowledge-base')
 }
 
-/** 知识库数据文件绝对路径。 */
-export function kbPath(): string {
+/**
+ * 知识库数据文件绝对路径。
+ *
+ * @param override 配置里的 dbPath；空则用默认位置。
+ */
+export function kbPath(override?: string): string {
+  if (override !== undefined && override !== '') return override
   return join(kbRoot(), 'kb.sqlite')
 }
 
@@ -73,6 +109,21 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT NOT NULL
 );
 
+-- 文件同步状态：记录每个被监控文件的 mtime/size 与解析结果，
+-- 用于增量判断（未变化则跳过）、失败留存（下次重试）与 UI 状态展示。
+CREATE TABLE IF NOT EXISTS kb_file (
+  source     TEXT PRIMARY KEY,
+  root_label TEXT NOT NULL DEFAULT '',
+  rel_path   TEXT NOT NULL DEFAULT '',
+  mtime_ms   INTEGER NOT NULL DEFAULT 0,
+  size       INTEGER NOT NULL DEFAULT 0,
+  status     TEXT NOT NULL DEFAULT 'ok',
+  message    TEXT,
+  chunks     INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_kb_file_root ON kb_file(root_label);
+
 -- FTS5 全文检索（trigram tokenizer：中文按 3 字滑窗子串匹配，无需分词器）。
 -- 外部内容表 + 程序手动同步（见 ftsInsert / ftsDelete / syncFts）。
 CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(
@@ -81,11 +132,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(
 );
 `
 
-/** 打开（必要时创建）知识库，并保证 FTS 索引与数据一致。 */
-export function openKb(): DatabaseSync {
-  const path = kbPath()
+/**
+ * 打开（必要时创建）知识库，并保证 FTS 索引与数据一致。
+ *
+ * @param options 来自共享配置的运行参数（dbPath 等）。
+ */
+export function openKb(options: KbRuntimeOptions = {}): DatabaseSync {
+  const path = kbPath(options.dbPath)
   mkdirSync(dirname(path), { recursive: true })
   const db = new DatabaseSync(path)
+  // WAL：允许读写并发（扫描线程写 + Web 读取互不阻塞）。
+  // busy_timeout：拿到锁冲突时等待而不是立刻抛 SQLITE_BUSY。
+  try {
+    db.exec('PRAGMA journal_mode = WAL')
+    db.exec('PRAGMA busy_timeout = 5000')
+    db.exec('PRAGMA synchronous = NORMAL')
+  } catch {
+    // 旧文件系统或只读介质不支持 WAL 时退回默认模式，不影响功能。
+  }
   db.exec(SCHEMA)
   syncFts(db)
   return db
@@ -183,16 +247,21 @@ export function updateEntry(db: DatabaseSync, id: number, category: string, tags
   }
 }
 
-/** 列出条目（可按 category 过滤，按更新时间倒序）。 */
-export function listEntries(db: DatabaseSync, category?: string): KbRow[] {
+/**
+ * 列出条目（可按 category 过滤，按更新时间倒序）。
+ *
+ * @param limit 返回条数上限（默认取 SETTINGS_DEFAULTS.listLimit）。
+ */
+export function listEntries(db: DatabaseSync, category?: string, limit: number = SETTINGS_DEFAULTS.listLimit): KbRow[] {
   const where = category !== undefined && category !== '' ? 'WHERE category = ?' : ''
   const params: Array<string | number> = []
   if (category !== undefined && category !== '') params.push(category)
+  params.push(limit)
   const rows = db.prepare(`
     SELECT id, category, name, summary, payload, tags, source, updated_at
     FROM kb ${where}
     ORDER BY updated_at DESC, id DESC
-    LIMIT 1000
+    LIMIT ?
   `).all(...params) as Record<string, unknown>[]
   return rows.map(rowToKbRow)
 }
@@ -205,6 +274,7 @@ export function searchKb(db: DatabaseSync, args: KbSearchArgs): KbRow[] {
   const q = args.query.trim()
   if (q === '') return []
   const category = args.category !== undefined && args.category !== '' ? args.category : undefined
+  const limit = args.limit ?? SETTINGS_DEFAULTS.searchLimit
 
   // FTS5 路径（trigram 需要至少 3 个字符）。
   if (q.length >= 3) {
@@ -216,14 +286,14 @@ export function searchKb(db: DatabaseSync, args: KbSearchArgs): KbRow[] {
           FROM kb JOIN kb_fts ON kb_fts.rowid = kb.id
           WHERE kb.category = ? AND kb_fts MATCH ?
           ORDER BY bm25(kb_fts)
-          LIMIT 50`
+          LIMIT ?`
         : `
           SELECT kb.id, kb.category, kb.name, kb.summary, kb.payload, kb.tags, kb.source, kb.updated_at
           FROM kb JOIN kb_fts ON kb_fts.rowid = kb.id
           WHERE kb_fts MATCH ?
           ORDER BY bm25(kb_fts)
-          LIMIT 50`
-      const params: Array<string | number> = category !== undefined ? [category, match] : [match]
+          LIMIT ?`
+      const params: Array<string | number> = category !== undefined ? [category, match, limit] : [match, limit]
       const rows = db.prepare(sql).all(...params) as Record<string, unknown>[]
       if (rows.length > 0) return rows.map(rowToKbRow)
     } catch {
@@ -238,13 +308,13 @@ export function searchKb(db: DatabaseSync, args: KbSearchArgs): KbRow[] {
     : '(name LIKE ? OR summary LIKE ? OR payload LIKE ? OR tags LIKE ?)'
   const params: Array<string | number> = []
   if (category !== undefined) params.push(category)
-  params.push(like, like, like, like)
+  params.push(like, like, like, like, limit)
   const rows = db.prepare(`
     SELECT id, category, name, summary, payload, tags, source, updated_at
     FROM kb
     WHERE ${where}
     ORDER BY updated_at DESC, id DESC
-    LIMIT 50
+    LIMIT ?
   `).all(...params) as Record<string, unknown>[]
   return rows.map(rowToKbRow)
 }
@@ -339,6 +409,135 @@ export function removeCategory(db: DatabaseSync, name: string): boolean {
   return true
 }
 
+/**
+ * ── 通用 meta 读写 ──────────────────────────────────────────────────────
+ * meta 表是 key/value 文本存储。这里提供通用出口，供跨插件行共享状态
+ * （host 工具行写、web 端点行读——两行各持一个连接，但指向同一个 SQLite 文件）。
+ */
+export function getMeta(db: DatabaseSync, key: string): string | undefined {
+  const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value: string } | undefined
+  return row?.value
+}
+
+export function setMeta(db: DatabaseSync, key: string, value: string): void {
+  db.prepare(
+    'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+  ).run(key, value)
+}
+
+/**
+ * ── 同步进度（跨插件行） ──────────────────────────────────────────────────
+ *
+ * 扫描器只在 host 工具行运行；Web UI 走 web 端点行。两者用同一个 SQLite 文件，
+ * 所以扫描器把进度写进 meta，Web 端读出来即可显示「同步中 x/y」——不需要 IPC。
+ * 首屏切到映射模式时，扫描刚在后台起跑，这份进度正是"首次加载会卡一下"的提示来源。
+ */
+const META_SYNC_STATUS = 'sync_status'
+
+/** 一轮同步的进度快照。 */
+export interface SyncStatus {
+  /** 是否有同步正在进行。 */
+  running: boolean
+  /** 触发原因（启动扫描 / 定时兜底 / 手动同步…）。 */
+  reason: string
+  /** 本轮预计文件总数（未知时为 0）。 */
+  total: number
+  /** 已处理文件数。 */
+  done: number
+  /** 新增/更新/失败计数（供进度文案）。 */
+  added: number
+  updated: number
+  failed: number
+  /** 本轮开始与结束时间戳（毫秒）。 */
+  startedAt: number
+  finishedAt: number | null
+}
+
+/** 写入同步进度（host 行调用）。 */
+export function setSyncStatus(db: DatabaseSync, status: SyncStatus): void {
+  setMeta(db, META_SYNC_STATUS, JSON.stringify(status))
+}
+
+/**
+ * 读取同步进度（web 行调用）。
+ *
+ * 兜底：meta 里没有记录、或记录陈旧（超过 staleMs 仍是 running，多半是宿主
+ * 被强杀留下的脏值）→ 返回 null，让 UI 不显示"同步中"。
+ */
+export function getSyncStatus(db: DatabaseSync, staleMs = 5 * 60 * 1000): SyncStatus | null {
+  const raw = getMeta(db, META_SYNC_STATUS)
+  if (raw === undefined) return null
+  try {
+    const parsed = JSON.parse(raw) as SyncStatus
+    if (typeof parsed.running !== 'boolean' || typeof parsed.startedAt !== 'number') return null
+    // running 但长时间没更新 → 视为脏数据（宿主异常退出没来得及收尾）。
+    if (parsed.running) {
+      const anchor = Math.max(parsed.startedAt, parsed.finishedAt ?? 0)
+      if (Date.now() - anchor > staleMs) return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+/** 分类删除（含级联）的三种结果。 */
+export type DeleteCategoryResult =
+  | { status: 'deleted'; entries: number; files: number; monitoredFiles: number }
+  | { status: 'needs-confirm'; entries: number; files: number; monitoredFiles: number }
+  | { status: 'not-found' }
+
+/**
+ * 删除目录（分类）。
+ *
+ * 三态返回而非抛错：调用方无法忽略「需要确认」这一分支。
+ *   - `not-found`      : 该分类既无条目也不在自定义目录列表里。
+ *   - `needs-confirm`  : 目录非空且未给 force，**不删除任何数据**，只返回计数供 UI 二次确认。
+ *   - `deleted`        : 已删除条目、`kb_file` 行，并从自定义目录列表移除。
+ *
+ * @param name  分类名。
+ * @param force 是否确认级联删除。
+ */
+export function deleteCategory(db: DatabaseSync, name: string, force: boolean): DeleteCategoryResult {
+  const sources = (db.prepare('SELECT DISTINCT source FROM kb WHERE category = ?').all(name) as Array<{ source: string | null }>)
+    .map((row) => row.source)
+    .filter((source): source is string => source !== null && source !== '')
+  const entries = (db.prepare('SELECT COUNT(*) AS n FROM kb WHERE category = ?').get(name) as { n: number }).n
+  const inCustom = getCustomCategories(db).includes(name)
+  if (entries === 0 && !inCustom) return { status: 'not-found' }
+
+  // 统计其中来自监控目录的文件数（kb_file.root_label 非空）。
+  let monitoredFiles = 0
+  const stateStmt = db.prepare("SELECT root_label FROM kb_file WHERE source = ? AND root_label <> ''")
+  for (const source of sources) {
+    if (stateStmt.get(source) !== undefined) monitoredFiles++
+  }
+
+  if (entries > 0 && !force) {
+    return { status: 'needs-confirm', entries, files: sources.length, monitoredFiles }
+  }
+
+  const ids = db.prepare('SELECT id FROM kb WHERE category = ?').all(name) as Array<{ id: number }>
+  db.exec('BEGIN')
+  try {
+    db.prepare('DELETE FROM kb WHERE category = ?').run(name)
+    const deleteState = db.prepare('DELETE FROM kb_file WHERE source = ?')
+    for (const source of sources) deleteState.run(source)
+    db.exec('COMMIT')
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // 回滚失败保留原始错误。
+    }
+    throw error
+  }
+  // FTS 是外部内容表，必须逐条显式同步（事务外做，保持与既有 deleteEntry 一致）。
+  for (const { id } of ids) ftsDelete(db, id)
+  setCustomCategories(db, getCustomCategories(db).filter((c) => c !== name))
+  return { status: 'deleted', entries: ids.length, files: sources.length, monitoredFiles }
+}
+
 /** 分类重命名时，同步更新自定义分类列表中的名字。 */
 export function renameCustomCategory(db: DatabaseSync, oldName: string, newName: string): void {
   const list = getCustomCategories(db)
@@ -355,4 +554,321 @@ export function deleteFile(db: DatabaseSync, source: string): number {
   const deleted = Number(db.prepare('DELETE FROM kb WHERE source = ?').run(source).changes)
   for (const { id } of ids) ftsDelete(db, id)
   return deleted
+}
+
+// ── 维护：索引重建与健康检查 ──────────────────────────────────────────────
+
+/**
+ * 全量重建 FTS 索引。
+ *
+ * 与 `syncFts` 的区别：那个只在行数不一致时自动全量回填；本函数是**无条件重建**，
+ * 供设置面板的「重建索引」按钮使用——行数一致但内容损坏（如外部内容表被写坏）
+ * 时，只有无条件重建能修好。
+ *
+ * @returns 重建后的索引行数。
+ */
+export function rebuildFts(db: DatabaseSync): number {
+  db.exec("INSERT INTO kb_fts(kb_fts) VALUES ('delete-all')")
+  const rows = db.prepare('SELECT id, name, summary, payload, tags FROM kb').all() as Array<{
+    id: number; name: string; summary: string; payload: string; tags: string
+  }>
+  const insert = db.prepare('INSERT INTO kb_fts(rowid, name, summary, payload, tags) VALUES (?, ?, ?, ?, ?)')
+  for (const row of rows) insert.run(row.id, row.name, row.summary, row.payload, row.tags)
+  return rows.length
+}
+
+/** 健康检查结果。 */
+export interface KbHealth {
+  /** kb 表条目数。 */
+  entries: number
+  /** kb_fts 索引行数。 */
+  ftsRows: number
+  /**
+   * FTS 索引是否健康。
+   *
+   * 注意：不能只比 `COUNT(*)`。kb_fts 是**外部内容表**，对它的 COUNT 会回落到
+   * 统计 `kb` 表行数——即使内部索引被 `delete-all` 清空，计数依然相等。
+   * 因此这里用两个真实探测：
+   *   1. 行数是否一致（能发现数据与索引脱节）；
+   *   2. 抽样 `MATCH` 能否命中（能发现索引被清空但数据还在）。
+   */
+  ftsConsistent: boolean
+  /** 抽样探测的样本数（0 表示库为空，无从探测）。 */
+  ftsProbeSamples: number
+  /** kb_file 表行数。 */
+  fileStates: number
+  /** 状态为 ok 但库中已无条目的 source 数（不一致记录）。 */
+  orphanFileStates: number
+  /** 分类数。 */
+  categories: number
+  /** 数据库文件大小（字节）；文件不存在时为 null。 */
+  dbSizeBytes: number | null
+  /** 当前 journal_mode。 */
+  journalMode: string
+  /** 数据库文件路径。 */
+  dbPath: string
+}
+
+/**
+ * 健康检查：不修改任何数据，只读取一致性与容量信息。
+ *
+ * @param db 已打开的数据库。
+ * @param dbPath 数据库文件路径（用于统计大小）。
+ */
+export function checkHealth(db: DatabaseSync, dbPath?: string): KbHealth {
+  const entries = (db.prepare('SELECT COUNT(*) AS n FROM kb').get() as { n: number }).n
+  const ftsRows = (db.prepare('SELECT COUNT(*) AS n FROM kb_fts').get() as { n: number }).n
+  const fileStates = (db.prepare('SELECT COUNT(*) AS n FROM kb_file').get() as { n: number }).n
+  // 状态 ok 却查不到条目的记录：文件还在但内容没进库，属于不一致。
+  const orphanFileStates = (db.prepare(`
+    SELECT COUNT(*) AS n FROM kb_file f
+    WHERE f.status = 'ok' AND NOT EXISTS (SELECT 1 FROM kb WHERE kb.source = f.source)
+  `).get() as { n: number }).n
+  const categories = (db.prepare('SELECT COUNT(DISTINCT category) AS n FROM kb').get() as { n: number }).n
+  let journalMode = 'unknown'
+  try {
+    journalMode = String((db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string }).journal_mode ?? 'unknown')
+  } catch {
+    // 某些介质查询 PRAGMA 会失败，不影响健康检查的其余部分。
+  }
+  let dbSizeBytes: number | null = null
+  if (dbPath !== undefined && existsSync(dbPath)) {
+    try {
+      dbSizeBytes = statSync(dbPath).size
+    } catch {
+      dbSizeBytes = null
+    }
+  }
+
+  const probe = probeFts(db, entries)
+
+  return {
+    entries,
+    ftsRows,
+    ftsConsistent: entries === ftsRows && probe.healthy,
+    ftsProbeSamples: probe.samples,
+    fileStates,
+    orphanFileStates,
+    categories,
+    dbSizeBytes,
+    journalMode,
+    dbPath: dbPath ?? '',
+  }
+}
+
+/**
+ * 抽样探测 FTS 索引是否真的可用。
+ *
+ * 外部内容表的 COUNT 不可信（会回落到主表），所以取若干条真实条目的名称做
+ * `MATCH` 探测：库中有的内容应当在索引里也能搜到。
+ *
+ * @returns `healthy` = 探测无异常；`samples` = 实际探测条数。
+ */
+function probeFts(db: DatabaseSync, entries: number): { healthy: boolean; samples: number } {
+  if (entries === 0) return { healthy: true, samples: 0 }
+  const rows = db.prepare('SELECT name FROM kb ORDER BY id DESC LIMIT 3').all() as Array<{ name: string }>
+  let samples = 0
+  for (const row of rows) {
+    // trigram 分词器需要至少 3 个字符；名称通常够长，短名直接跳过。
+    const needle = row.name.slice(0, 40)
+    if (needle.length < 3) continue
+    samples++
+    try {
+      const hit = db.prepare('SELECT rowid FROM kb_fts WHERE kb_fts MATCH ? LIMIT 1').get(`"${needle.replaceAll('"', '""')}"`)
+      if (hit === undefined) return { healthy: false, samples }
+    } catch {
+      // MATCH 抛错（索引损坏）本身就是不健康。
+      return { healthy: false, samples }
+    }
+  }
+  return { healthy: true, samples }
+}
+
+/**
+ * ── 文件同步状态（kb_file）────────────────────────────────────────────────
+ * 扫描器用这些函数做增量判断、失败留存与状态展示。
+ */
+
+/** 读取全部文件同步状态。 */
+export function listFileStates(db: DatabaseSync): KbFileRow[] {
+  const rows = db.prepare(`
+    SELECT source, root_label, rel_path, mtime_ms, size, status, message, chunks, updated_at
+    FROM kb_file ORDER BY updated_at DESC, source
+  `).all() as Record<string, unknown>[]
+  return rows.map((row) => ({
+    source: row.source as string,
+    rootLabel: row.root_label as string,
+    relPath: row.rel_path as string,
+    mtimeMs: Number(row.mtime_ms),
+    size: Number(row.size),
+    status: (row.status as KbFileRow['status']) ?? 'ok',
+    message: (row.message as string | null) ?? null,
+    chunks: Number(row.chunks),
+    updatedAt: row.updated_at as string,
+  }))
+}
+
+/** 读取单个文件的同步状态（增量判断用）。 */
+export function getFileState(db: DatabaseSync, source: string): KbFileRow | undefined {
+  const row = db.prepare('SELECT source FROM kb_file WHERE source = ?').get(source) as { source: string } | undefined
+  if (row === undefined) return undefined
+  return listFileStateRow(db, source)
+}
+
+function listFileStateRow(db: DatabaseSync, source: string): KbFileRow | undefined {
+  const row = db.prepare(`
+    SELECT source, root_label, rel_path, mtime_ms, size, status, message, chunks, updated_at
+    FROM kb_file WHERE source = ?
+  `).get(source) as Record<string, unknown> | undefined
+  if (row === undefined) return undefined
+  return {
+    source: row.source as string,
+    rootLabel: row.root_label as string,
+    relPath: row.rel_path as string,
+    mtimeMs: Number(row.mtime_ms),
+    size: Number(row.size),
+    status: (row.status as KbFileRow['status']) ?? 'ok',
+    message: (row.message as string | null) ?? null,
+    chunks: Number(row.chunks),
+    updatedAt: row.updated_at as string,
+  }
+}
+
+/** 写一条文件同步状态（覆盖式）。 */
+export function upsertFileState(
+  db: DatabaseSync,
+  input: {
+    source: string
+    rootLabel: string
+    relPath: string
+    mtimeMs: number
+    size: number
+    status: KbFileRow['status']
+    message?: string | null
+    chunks: number
+  },
+): void {
+  db.prepare(`
+    INSERT INTO kb_file (source, root_label, rel_path, mtime_ms, size, status, message, chunks, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    ON CONFLICT(source) DO UPDATE SET
+      root_label = excluded.root_label,
+      rel_path   = excluded.rel_path,
+      mtime_ms   = excluded.mtime_ms,
+      size       = excluded.size,
+      status     = excluded.status,
+      message    = excluded.message,
+      chunks     = excluded.chunks,
+      updated_at = datetime('now')
+  `).run(
+    input.source, input.rootLabel, input.relPath, input.mtimeMs, input.size,
+    input.status, input.message ?? null, input.chunks,
+  )
+}
+
+/** 删除一个文件的同步状态（文件从磁盘消失时）。 */
+export function deleteFileState(db: DatabaseSync, source: string): void {
+  db.prepare('DELETE FROM kb_file WHERE source = ?').run(source)
+}
+
+/**
+ * 替换一个文件在知识库中的全部条目（重新扫描时用）。
+ *
+ * 语义是「先清空该 source 的旧条目，再写入新切块」——这比逐条 upsert 更准确：
+ * 文件改短后，旧的多余切块必须被删掉，否则会残留过期内容。
+ * 整个过程在一个事务里，避免中途失败留下半套数据。
+ *
+ * @returns 写入的条目数。
+ */
+export function replaceFileEntries(
+  db: DatabaseSync,
+  source: string,
+  entries: ReadonlyArray<Omit<KbEntryInput, 'source'>>,
+): number {
+  db.exec('BEGIN')
+  try {
+    // 先删旧条目（含 FTS）。
+    const ids = db.prepare('SELECT id FROM kb WHERE source = ?').all(source) as Array<{ id: number }>
+    if (ids.length > 0) {
+      db.prepare('DELETE FROM kb WHERE source = ?').run(source)
+      for (const { id } of ids) ftsDelete(db, id)
+    }
+    // 再插入新条目。沿用 upsertEntry 的 (source, name) 唯一索引语义。
+    const insert = db.prepare(`
+      INSERT INTO kb (category, name, summary, payload, tags, source, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+    `)
+    const insertFts = db.prepare('INSERT INTO kb_fts(rowid, name, summary, payload, tags) VALUES (?, ?, ?, ?, ?)')
+    for (const entry of entries) {
+      const tags = JSON.stringify(entry.tags ?? [])
+      const payload = typeof entry.payload === 'string' ? entry.payload : JSON.stringify(entry.payload)
+      const result = insert.run(entry.category, entry.name, entry.summary, payload, tags, source)
+      const id = Number(result.lastInsertRowid)
+      insertFts.run(id, entry.name, entry.summary, payload, tags)
+    }
+    db.exec('COMMIT')
+    return entries.length
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    } catch {
+      // 回滚失败时保留原始错误。
+    }
+    throw error
+  }
+}
+
+/** 某 source 现有条目的分类（用于重扫时保留用户手动归的类）。 */
+export function getFileCategory(db: DatabaseSync, source: string): string | undefined {
+  const row = db.prepare(
+    'SELECT category FROM kb WHERE source = ? ORDER BY id LIMIT 1',
+  ).get(source) as { category: string } | undefined
+  return row?.category
+}
+
+/** 按 rootLabel 汇总文件状态（UI 展示用）。 */
+export function summarizeFileStates(db: DatabaseSync): Array<{
+  rootLabel: string
+  total: number
+  ok: number
+  error: number
+  skipped: number
+  chunks: number
+}> {
+  const rows = db.prepare(`
+    SELECT root_label,
+           COUNT(*) AS total,
+           SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok,
+           SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS error,
+           SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) AS skipped,
+           SUM(chunks) AS chunks
+    FROM kb_file GROUP BY root_label ORDER BY root_label
+  `).all() as Array<Record<string, unknown>>
+  return rows.map((row) => ({
+    rootLabel: (row.root_label as string) ?? '',
+    total: Number(row.total ?? 0),
+    ok: Number(row.ok ?? 0),
+    error: Number(row.error ?? 0),
+    skipped: Number(row.skipped ?? 0),
+    chunks: Number(row.chunks ?? 0),
+  }))
+}
+
+/** 列出解析失败/跳过的文件（UI 展示原因）。 */
+export function listProblemFiles(db: DatabaseSync, limit = 100): KbFileRow[] {
+  const rows = db.prepare(`
+    SELECT source, root_label, rel_path, mtime_ms, size, status, message, chunks, updated_at
+    FROM kb_file WHERE status <> 'ok' ORDER BY updated_at DESC LIMIT ?
+  `).all(limit) as Record<string, unknown>[]
+  return rows.map((row) => ({
+    source: row.source as string,
+    rootLabel: row.root_label as string,
+    relPath: row.rel_path as string,
+    mtimeMs: Number(row.mtime_ms),
+    size: Number(row.size),
+    status: (row.status as KbFileRow['status']) ?? 'ok',
+    message: (row.message as string | null) ?? null,
+    chunks: Number(row.chunks),
+    updatedAt: row.updated_at as string,
+  }))
 }

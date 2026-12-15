@@ -10,46 +10,113 @@
  *   POST /api/kb/move-file       文件移动（改分类）
  *   POST /api/kb/rename-file     文件重命名
  *   POST /api/kb/create-category 新建目录（持久化自定义分类）
- *   POST /api/kb/delete-category 删除空目录
+ *   POST /api/kb/delete-category 删除目录（空目录直接删；非空需 force）
+ *   GET  /api/kb/folders         监控目录与文件同步状态（只读）
+ *   POST /api/kb/folder-rescan   手动触发监控目录同步
+ *   GET  /api/kb/settings        读取生效配置 + 默认值 + 健康概览
+ *   POST /api/kb/settings        保存配置（含可选数据库路径迁移）
+ *   POST /api/kb/maintenance     维护动作（重建 FTS / 健康检查）
  *
- * 注意：端点走本地回环即可（本机 GUI 使用）；如需跨机器访问请由部署方加反代鉴权。
+ * 使用模式（见 config.ts）：
+ *   - upload（默认）：用户自管内容，所有写端点可用。
+ *   - mirror：内容严格映射磁盘、只读；所有写端点返回 409。
+ *
+ * 注意：本行**不实例化扫描器**。扫描/监听只在 host 工具行（./index.ts）进行，
+ * 这里只读 kb_file 表来展示状态，避免两个插件行并发写同一个 SQLite。
+ *
+ * 端点走本地回环即可（本机 GUI 使用）；如需跨机器访问请由部署方加反代鉴权。
  */
 
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync, writeFileSync, rmSync, existsSync, statSync, copyFileSync } from 'node:fs'
+import { readdir, stat } from 'node:fs/promises'
+import { dirname, join, resolve, sep, isAbsolute } from 'node:path'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 // Type-only：拉入 webServer 服务对 Context 的合并（ctx.webServer）。
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import {
-  kbRoot, openKb, upsertEntry, updateEntry, listEntries, searchKb,
+  kbRoot, kbPath, openKb, upsertEntry, updateEntry, listEntries, searchKb,
   renameCategory, renameCustomCategory, moveFile, renameFile,
-  addCategory, removeCategory, getCustomCategories, deleteFile, deleteEntry,
+  addCategory, getCustomCategories, deleteFile, deleteEntry,
+  deleteCategory, rebuildFts, checkHealth,
+  listFileStates, listProblemFiles, summarizeFileStates, getSyncStatus, type KbFileRow,
 } from './kb.ts'
 import { parseDocument, suggestCategory } from './parse.ts'
+import { normalizeFolders, normalizeSync, type RawFolderConfig, type RawSyncConfig } from './folders.ts'
+import { FolderScanner } from './scanner.ts'
+import { detectPython } from './office.ts'
+import {
+  getSettings, updateSettings, validateSettingsPatch, settingsFilePath,
+  SETTINGS_DEFAULTS, SETTINGS_LIMITS, RESTART_FIELDS,
+  type KbSettings,
+} from './config.ts'
 
 export const name = 'dsh-knowledge-base/web'
 
 export interface Config {
   categories: string[]
+  folders: RawFolderConfig[]
+  sync: RawSyncConfig
 }
 
 export const Config: Schema<Config> = Schema.object({
   categories: Schema.array(String).default([]),
+  // 与 host 行保持一致，便于 UI 展示目录列表与手动触发重扫。
+  folders: Schema.array(Schema.object({
+    path: Schema.string().required(),
+    label: Schema.string(),
+    categoryDepth: Schema.number(),
+    recursive: Schema.boolean(),
+    ignore: Schema.array(String),
+  })).default([]),
+  sync: Schema.object({
+    watch: Schema.boolean(),
+    rescanMinutes: Schema.number(),
+    maxFileMB: Schema.number(),
+    maxFiles: Schema.number(),
+    pythonPath: Schema.string(),
+  }).default({}),
 })
 
 export const inject = ['tools', 'webServer', 'llm', 'agentDefaultModel']
 
 export function apply(ctx: Context, config: Config): (() => void) | void {
-  const db = openKb()
+  // 基础层：来自 cordis Config（管理员入口）。用户层 config.json 优先。
+  const baseline: Partial<KbSettings> = {
+    folders: config.folders as unknown as KbSettings['folders'],
+    sync: config.sync as unknown as KbSettings['sync'],
+  }
+  let settings = getSettings(baseline)
+
+  const db = openKb({ dbPath: settings.dbPath })
   const { webServer } = ctx
+  // 仅用于手动重扫端点：按需构造一次性扫描器（不调用 start，因此不注册监听）。
+  const folders = normalizeFolders(settings.folders as unknown as RawFolderConfig[], process.cwd())
+  const syncSpec = normalizeSync(settings.sync as unknown as RawSyncConfig)
+
+  /**
+   * 模式门控：映射模式拒绝一切写操作。
+   *
+   * 只放在后端是真正的约束；前端隐藏按钮只是体验优化。
+   *
+   * @returns true 表示已拒绝并写好响应。
+   */
+  const rejectIfMirror = (res: ServerResponse): boolean => {
+    if (settings.mode !== 'mirror') return false
+    sendJson(res, 409, {
+      error: '映射模式下内容只读。该模式的知识库严格映射磁盘目录，请直接修改磁盘文件。',
+      mode: 'mirror',
+    })
+    return true
+  }
 
   // ── 上传导入 ────────────────────────────────────────────────────────────
   webServer.register({
     kind: 'exact',
     path: '/api/kb/import',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (rejectIfMirror(res)) return
       try {
         const body = await readJsonBody(req)
         const name = String(body.name ?? '')
@@ -57,17 +124,19 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
         if (name === '' || contentBase64 === '') {
           return sendJson(res, 400, { error: 'name 与 contentBase64 必填' })
         }
-        // 写临时文件 → 统一走 parseDocument（支持 docx/pdf 若系统工具可用）
+        // 写临时文件 → 统一走 parseDocument（支持 docx/pdf 等格式）
         const inbox = join(kbRoot(), 'inbox')
         mkdirSync(inbox, { recursive: true })
         const tmpPath = join(inbox, sanitize(name))
         writeFileSync(tmpPath, Buffer.from(contentBase64, 'base64'))
         try {
-          const parsed = await parseDocument(tmpPath)
+          const parsed = await parseDocument(tmpPath, {
+            chunkMax: settings.chunkMax, minChunk: settings.minChunk,
+          })
           const suggested = suggestCategory(name, parsed.chunks[0]?.payload ?? '', config.categories)
           const category = typeof body.category === 'string' && body.category !== ''
             ? body.category
-            : (suggested ?? defaultCategory(config.categories))
+            : (suggested ?? settings.defaultCategory)
           const ids: number[] = []
           for (const chunk of parsed.chunks) {
             ids.push(upsertEntry(db, {
@@ -102,6 +171,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     kind: 'exact',
     path: '/api/kb/update',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (rejectIfMirror(res)) return
       try {
         const body = await readJsonBody(req)
         const id = Number(body.id)
@@ -123,7 +193,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     handler: async (req: IncomingMessage, res: ServerResponse) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       const category = url.searchParams.get('category') ?? undefined
-      const rows = listEntries(db, category)
+      const rows = listEntries(db, category, settings.listLimit)
       sendJson(res, 200, {
         matched: rows.length,
         categories: allCategories(db, config.categories),
@@ -146,8 +216,8 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
       const categoryParam = url.searchParams.get('category')
       if (q === '') return sendJson(res, 400, { error: 'q 必填' })
       const rows = categoryParam === null
-        ? searchKb(db, { query: q })
-        : searchKb(db, { query: q, category: categoryParam })
+        ? searchKb(db, { query: q, limit: settings.searchLimit })
+        : searchKb(db, { query: q, category: categoryParam, limit: settings.searchLimit })
       sendJson(res, 200, {
         matched: rows.length,
         rows: rows.map((r) => ({
@@ -164,6 +234,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     kind: 'exact',
     path: '/api/kb/rename-category',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (rejectIfMirror(res)) return
       try {
         const body = await readJsonBody(req)
         const oldCategory = String(body.oldCategory ?? '')
@@ -184,6 +255,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     kind: 'exact',
     path: '/api/kb/create-category',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (rejectIfMirror(res)) return
       try {
         const body = await readJsonBody(req)
         const name = String(body.name ?? '').trim()
@@ -196,18 +268,38 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     },
   })
 
-  // ── 删除空目录 ──────────────────────────────────────────────────────────
+  // ── 删除目录（空目录直接删；非空需 force 确认级联）────────────────────
   webServer.register({
     kind: 'exact',
     path: '/api/kb/delete-category',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (rejectIfMirror(res)) return
       try {
         const body = await readJsonBody(req)
-        const name = String(body.name ?? '')
+        const name = String(body.name ?? '').trim()
         if (name === '') return sendJson(res, 400, { error: 'name 必填' })
-        const removed = removeCategory(db, name)
-        if (!removed) return sendJson(res, 400, { error: '目录下有条目，无法删除（请先移动或清空）' })
-        return sendJson(res, 200, { deleted: name, categories: allCategories(db, config.categories) })
+        const force = body.force === true
+        const result = deleteCategory(db, name, force)
+        if (result.status === 'not-found') {
+          return sendJson(res, 404, { error: `目录「${name}」不存在` })
+        }
+        if (result.status === 'needs-confirm') {
+          return sendJson(res, 409, {
+            error: `目录「${name}」下有 ${result.entries} 个条目，删除后不可恢复`,
+            needsConfirm: true,
+            name,
+            entries: result.entries,
+            files: result.files,
+            monitoredFiles: result.monitoredFiles,
+          })
+        }
+        return sendJson(res, 200, {
+          deleted: name,
+          entries: result.entries,
+          files: result.files,
+          monitoredFiles: result.monitoredFiles,
+          categories: allCategories(db, config.categories),
+        })
       } catch (error) {
         return sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
       }
@@ -219,6 +311,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     kind: 'exact',
     path: '/api/kb/move-file',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (rejectIfMirror(res)) return
       try {
         const body = await readJsonBody(req)
         const source = String(body.source ?? '')
@@ -237,6 +330,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     kind: 'exact',
     path: '/api/kb/rename-file',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (rejectIfMirror(res)) return
       try {
         const body = await readJsonBody(req)
         const source = String(body.source ?? '')
@@ -256,6 +350,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     kind: 'exact',
     path: '/api/kb/delete-file',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (rejectIfMirror(res)) return
       try {
         const body = await readJsonBody(req)
         const source = String(body.source ?? '')
@@ -273,6 +368,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     kind: 'exact',
     path: '/api/kb/delete-entry',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (rejectIfMirror(res)) return
       try {
         const body = await readJsonBody(req)
         const id = Number(body.id)
@@ -306,14 +402,15 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     kind: 'exact',
     path: '/api/kb/classify',
     handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (rejectIfMirror(res)) return
       try {
         const body = await readJsonBody(req)
         const sources = Array.isArray(body.sources) ? body.sources.map(String) : undefined
         const targets: Array<{ source: string }> = sources !== undefined
           ? sources.map((source) => ({ source }))
           : db.prepare(
-              "SELECT source FROM kb GROUP BY source HAVING category = '未分类' ORDER BY MAX(updated_at) DESC LIMIT 20",
-            ).all() as Array<{ source: string }>
+              'SELECT source FROM kb GROUP BY source HAVING category = ? ORDER BY MAX(updated_at) DESC LIMIT 20',
+            ).all(settings.defaultCategory) as Array<{ source: string }>
         const llm = ctx.get('llm') as unknown as LlmLike | undefined
         // agentDefaultModel 是 Service 实例，需调用 currentSelection() 取 provider/model。
         const defaultModelSvc = ctx.get('agentDefaultModel') as unknown as { currentSelection?: () => DefaultModelLike } | undefined
@@ -340,10 +437,549 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
     },
   })
 
+  // ── 监控目录与同步状态（只读）───────────────────────────────────────────
+  webServer.register({
+    kind: 'exact',
+    path: '/api/kb/folders',
+    handler: async (_req: IncomingMessage, res: ServerResponse) => {
+      const states = listFileStates(db)
+      const python = await detectPython(syncSpec.pythonPath)
+      sendJson(res, 200, {
+        folders: folders.map((folder) => {
+          const scoped = states.filter((row) => row.rootLabel === folder.label)
+          return {
+            label: folder.label,
+            path: folder.path,
+            categoryDepth: folder.categoryDepth,
+            files: scoped.length,
+            ok: scoped.filter((r) => r.status === 'ok').length,
+            error: scoped.filter((r) => r.status === 'error').length,
+            skipped: scoped.filter((r) => r.status === 'skipped').length,
+            chunks: scoped.reduce((n, r) => n + r.chunks, 0),
+          }
+        }),
+        summary: summarizeFileStates(db),
+        sync: {
+          watch: syncSpec.watch,
+          rescanMinutes: syncSpec.rescanMinutes,
+          maxFileMB: syncSpec.maxFileMB,
+          maxFiles: syncSpec.maxFiles,
+        },
+        office: {
+          pythonAvailable: python !== undefined,
+          pythonPath: python ?? null,
+        },
+        problems: listProblemFiles(db, 50).map((row) => ({
+          source: row.source,
+          status: row.status,
+          message: row.message,
+          updatedAt: row.updatedAt,
+        })),
+      })
+    },
+  })
+
+  // ── 目录浏览（供「选择监控目录」弹窗使用）────────────────────────────────
+  // 本机 GUI 工具，信任级别与 kb_import（读任意路径）一致：仅列目录、不读文件内容。
+  // 跟随符号链接 = 关闭（防止误入网络盘/自引用目录）；过滤掉系统噪音目录。
+  webServer.register({
+    kind: 'exact',
+    path: '/api/kb/browse',
+    handler: async (req: IncomingMessage, res: ServerResponse) => {
+      try {
+        const url = new URL(req.url ?? '/', 'http://localhost')
+        let dir = url.searchParams.get('path') ?? ''
+        dir = dir.trim()
+        // 空 → 给出各平台起始锚点（Windows 列出盘符，类 Unix 从根开始）。
+        if (dir === '') {
+          if (process.platform === 'win32') return sendJson(res, 200, await browseRoots())
+          dir = '/'
+        }
+        const target = resolve(dir)
+        const info = await safeStat(target)
+        if (info === null || !info.isDirectory()) {
+          return sendJson(res, 400, { error: `目录不存在或不是目录：${target}` })
+        }
+        const parent = dirname(target)
+        const children: Array<{ name: string; path: string }> = []
+        let hasMore = false
+        try {
+          const dirents = await readdir(target, { withFileTypes: true })
+          let count = 0
+          for (const d of dirents) {
+            if (!d.isDirectory()) continue
+            if (BROWSE_SKIP.has(d.name)) continue
+            if (count >= BROWSE_LIMIT) { hasMore = true; break }
+            children.push({ name: d.name, path: join(target, d.name) })
+            count++
+          }
+        } catch (error) {
+          return sendJson(res, 400, { error: `无法读取目录：${error instanceof Error ? error.message : String(error)}` })
+        }
+        children.sort((a, b) => a.name.localeCompare(b.name, 'zh'))
+        // 返回当前路径、父路径（到达锚点则为 null）、子目录列表，供前端逐级导航。
+        return sendJson(res, 200, {
+          path: target,
+          parent: parent === target ? null : parent,
+          children,
+          hasMore,
+        })
+      } catch (error) {
+        return sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  // ── 目录搜索（内置浏览器的「搜索」能力）─────────────────────────────────
+  // 在 root 之下做有界广度优先遍历，收集名字包含关键词的子目录。
+  // 用节点数 / 深度 / 时间三重上限兜底，避免在超大目录树上卡住事件循环——
+  // 本行跑在宿主进程内，长时间同步阻塞会冻结所有 HTTP 响应，绝不允许。
+  webServer.register({
+    kind: 'exact',
+    path: '/api/kb/search-dir',
+    handler: async (req: IncomingMessage, res: ServerResponse) => {
+      try {
+        const url = new URL(req.url ?? '/', 'http://localhost')
+        const keyword = (url.searchParams.get('q') ?? '').trim().toLowerCase()
+        let root = (url.searchParams.get('root') ?? '').trim()
+        if (keyword === '') return sendJson(res, 200, { matches: [], truncated: false })
+        if (root === '') {
+          if (process.platform === 'win32') return sendJson(res, 400, { error: '请先选择要搜索的磁盘或目录' })
+          root = '/'
+        }
+        const start = resolve(root)
+        const info = await safeStat(start)
+        if (info === null || !info.isDirectory()) {
+          return sendJson(res, 400, { error: `目录不存在或不是目录：${start}` })
+        }
+        const deadline = Date.now() + SEARCH_TIME_BUDGET_MS
+        const queue: Array<{ dir: string; depth: number }> = [{ dir: start, depth: 0 }]
+        const matches: Array<{ name: string; path: string }> = []
+        let visited = 0
+        let truncated = false
+        while (queue.length > 0) {
+          const cur = queue.shift()
+          if (cur === undefined) break
+          // 时间预算到 → 直接收工并标记截断（已收集的结果照常返回）。
+          if (Date.now() > deadline) { truncated = true; break }
+          if (cur.depth >= SEARCH_MAX_DEPTH) { truncated = true; continue }
+          let dirents: import('node:fs').Dirent[]
+          try {
+            dirents = await readdir(cur.dir, { withFileTypes: true })
+          } catch {
+            // 无权限 / 竞态删除的目录跳过即可，不影响整体搜索。
+            continue
+          }
+          for (const d of dirents) {
+            if (!d.isDirectory()) continue
+            if (BROWSE_SKIP.has(d.name)) continue
+            visited++
+            const childPath = join(cur.dir, d.name)
+            if (d.name.toLowerCase().includes(keyword)) {
+              matches.push({ name: d.name, path: childPath })
+              if (matches.length >= SEARCH_MAX_RESULTS) { truncated = true; break }
+            }
+            if (visited >= SEARCH_MAX_NODES) { truncated = true; break }
+            queue.push({ dir: childPath, depth: cur.depth + 1 })
+          }
+          if (truncated) break
+        }
+        matches.sort((a, b) => a.path.localeCompare(b.path, 'zh'))
+        return sendJson(res, 200, { matches, truncated })
+      } catch (error) {
+        return sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  /** 列出 Windows 盘符（非 win32 不会用到）。 */
+  const browseRoots = async (): Promise<{ path: null; parent: null; children: Array<{ name: string; path: string }>; hasMore: boolean }> => {
+    const children: Array<{ name: string; path: string }> = []
+    for (let code = 65; code <= 90; code++) {
+      const letter = String.fromCharCode(code)
+      const root = `${letter}:\\`
+      if (existsSync(root)) children.push({ name: root, path: root })
+    }
+    return { path: null, parent: null, children, hasMore: false }
+  }
+
+  // ── 文件树（映射模式按磁盘目录结构展示）────────────────────────────────
+  // 数据来源 kb_file 表：root_label + rel_path 就是磁盘相对路径，无需读盘。
+  // 只有成功入库的文件才进树（status=ok），失败/跳过项在「同步状态」区单独展示。
+  webServer.register({
+    kind: 'exact',
+    path: '/api/kb/tree',
+    handler: async (req: IncomingMessage, res: ServerResponse) => {
+      // 带 source → 返回该文件的切块条目（前端点开树里的文件时懒加载，
+      // 不受 /api/kb/list 的 listLimit 截断影响）。
+      const qSource = new URL(req.url ?? '/', 'http://localhost').searchParams.get('source')
+      if (qSource !== null && qSource !== '') {
+        const rows = db.prepare(
+          'SELECT id, category, name, summary, source, updated_at AS updatedAt, tags FROM kb WHERE source = ? ORDER BY id',
+        ).all(qSource) as Array<{ id: number; category: string; name: string; summary: string; source: string; updatedAt: string; tags: string | null }>
+        const chunks = rows.map((r) => {
+          // tags 列存 JSON 文本（见 kb.ts upsertEntry），解析失败回落空数组。
+          let tags: string[] = []
+          try {
+            const parsed = JSON.parse(r.tags ?? '[]') as unknown
+            if (Array.isArray(parsed)) tags = parsed.map(String)
+          } catch { /* 脏数据按无标签处理 */ }
+          return {
+            id: r.id,
+            name: r.name,
+            summary: r.summary,
+            category: r.category,
+            source: r.source,
+            updatedAt: r.updatedAt,
+            tags,
+          }
+        })
+        return sendJson(res, 200, { source: qSource, chunks })
+      }
+      const states = listFileStates(db)
+      // source → 条目数（切块数）与首块摘要，用于树上的计数与悬浮提示。
+      // 摘要只取每个 source 的首块（MIN(id)）：一次 JOIN 即得，避免把全表 summary
+      // 拉进内存——本端点在同步期间被前端轮询，全量加载会明显拖慢响应。
+      const agg = new Map<string, { chunks: number; summary: string; category: string; updatedAt: string }>()
+      const rows = db.prepare(
+        `SELECT g.source AS source, g.n AS n, g.t AS t, k.summary AS summary, k.category AS category
+         FROM (
+           SELECT source, COUNT(*) AS n, MAX(updated_at) AS t, MIN(id) AS firstId
+           FROM kb GROUP BY source
+         ) g
+         JOIN kb k ON k.id = g.firstId`,
+      ).all() as Array<{ source: string; n: number; t: string; summary: string | null; category: string | null }>
+      for (const r of rows) {
+        agg.set(r.source, { chunks: r.n, summary: r.summary ?? '', category: r.category ?? '', updatedAt: r.t })
+      }
+      // 节点树：root（label）→ 逐级目录 → 文件。
+      const tree = buildTree(states, agg)
+      return sendJson(res, 200, {
+        mode: settings.mode,
+        folders: folders.map((f) => ({ label: f.label, path: f.path })),
+        tree,
+      })
+    },
+  })
+
+  // ── 同步进度（切换模式后的首次加载提示）──────────────────────────────────
+  // 扫描器只在 host 行跑，把进度写进共享 meta；这里读出来给 UI 显示 x/y。
+  webServer.register({
+    kind: 'exact',
+    path: '/api/kb/sync-status',
+    handler: async (_req: IncomingMessage, res: ServerResponse) => {
+      const status = getSyncStatus(db)
+      sendJson(res, 200, {
+        mode: settings.mode,
+        running: status?.running ?? false,
+        status,
+        // 已入库文件数（无进度记录时也能给 UI 一个"有多少内容"的判断）。
+        files: (db.prepare("SELECT COUNT(*) AS n FROM kb_file WHERE status = 'ok'").get() as { n: number }).n,
+        entries: (db.prepare('SELECT COUNT(*) AS n FROM kb').get() as { n: number }).n,
+      })
+    },
+  })
+
+  // ── 手动触发重扫 ────────────────────────────────────────────────────────
+  webServer.register({
+    kind: 'exact',
+    path: '/api/kb/folder-rescan',
+    handler: async (req: IncomingMessage, res: ServerResponse) => {
+      try {
+        const body = await readJsonBody(req)
+        const folder = String(body.folder ?? '').trim()
+        if (folders.length === 0) {
+          return sendJson(res, 200, {
+            scanned: 0, added: 0, updated: 0, removed: 0, failed: 0,
+            note: '未配置监控目录：请在 profile 的 cordis.patch.yml 中为 knowledge-base 行添加 config.folders',
+          })
+        }
+        const scopedFolders = folder === '' ? folders : folders.filter((f) => f.label === folder)
+        if (scopedFolders.length === 0) {
+          return sendJson(res, 400, { error: `未找到监控目录「${folder}」`, available: folders.map((f) => f.label) })
+        }
+        // 一次性扫描器：不调用 start()，因此不会注册 fs.watch 或定时器。
+        const scanner = new FolderScanner({
+          db,
+          folders: scopedFolders,
+          sync: syncSpec,
+          logger: (message) => console.log(`[knowledge-base/web] ${message}`),
+        })
+        try {
+          const summary = await scanner.syncAll({ reason: 'Web 手动同步' })
+          return sendJson(res, 200, {
+            scanned: summary.scanned,
+            added: summary.added,
+            updated: summary.updated,
+            unchanged: summary.unchanged,
+            removed: summary.removed,
+            failed: summary.failed,
+            elapsedMs: summary.elapsedMs,
+            problems: summary.problems.slice(0, 20),
+          })
+        } finally {
+          scanner.stop()
+        }
+      } catch (error) {
+        return sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
+  // ── 读取配置 ────────────────────────────────────────────────────────────
+  webServer.register({
+    kind: 'exact',
+    path: '/api/kb/settings',
+    handler: async (req: IncomingMessage, res: ServerResponse) => {
+      if (req.method !== 'GET') return sendSettingsPost(req, res)
+      const health = checkHealth(db, kbPath(settings.dbPath))
+      const pythonReady = await detectPython(syncSpec.pythonPath) !== undefined
+      sendJson(res, 200, {
+        settings,
+        defaults: SETTINGS_DEFAULTS,
+        limits: SETTINGS_LIMITS,
+        restartFields: RESTART_FIELDS,
+        settingsFile: settingsFilePath(),
+        // 健康概览也带上，省一次请求（设置页顶部要显示条目/文件数）。
+        health,
+        // 监控目录的实际生效值（可能来自 Config 而非 config.json）。
+        folders: folders.map((f) => ({ label: f.label, path: f.path })),
+        python: { available: pythonReady },
+      })
+    },
+  })
+
+  /**
+   * 保存配置。
+   *
+   * 支持 `migrate: true` 触发数据库路径迁移：先把现有库复制到新位置，再写配置。
+   * 迁移后需重启（两行各持一个 DatabaseSync 句柄，热切换会导致两边读写不同库）。
+   */
+  const sendSettingsPost = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    try {
+      const body = await readJsonBody(req)
+      const patch = (typeof body.settings === 'object' && body.settings !== null
+        ? body.settings
+        : body) as Record<string, unknown>
+      delete (patch as Record<string, unknown>).migrate
+
+      const errors = validateSettingsPatch(patch)
+      if (errors.length > 0) return sendJson(res, 400, { error: errors.join('；'), errors })
+
+      const previous = settings
+      const nextCandidate = { ...previous, ...patch } as KbSettings
+
+      // 需要迁移数据库时，先校验目标再复制，最后才落配置。
+      if (body.migrate === true) {
+        const targetPath = nextCandidate.dbPath
+        if (targetPath === '') {
+          // 迁移到默认位置也算合法：把库复制回默认目录。
+          const defaultPath = kbPath()
+          const migrateError = migrateDatabase(kbPath(previous.dbPath), defaultPath)
+          if (migrateError !== null) return sendJson(res, 400, { error: migrateError })
+        } else {
+          const target = targetPath.endsWith('.sqlite') ? targetPath : join(targetPath, 'kb.sqlite')
+          nextCandidate.dbPath = target
+          const migrateError = migrateDatabase(kbPath(previous.dbPath), target)
+          if (migrateError !== null) return sendJson(res, 400, { error: migrateError })
+        }
+      }
+
+      settings = updateSettings(patch, baseline)
+      const restartRequired = RESTART_FIELDS.some((field) => {
+        const before = previous[field as keyof KbSettings]
+        const after = settings[field as keyof KbSettings]
+        return JSON.stringify(before) !== JSON.stringify(after)
+      })
+      sendJson(res, 200, {
+        settings,
+        restartRequired,
+        restartFields: restartRequired ? RESTART_FIELDS.filter((field) => {
+          const before = previous[field as keyof KbSettings]
+          const after = settings[field as keyof KbSettings]
+          return JSON.stringify(before) !== JSON.stringify(after)
+        }) : [],
+      })
+    } catch (error) {
+      sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  // ── 维护动作 ────────────────────────────────────────────────────────────
+  webServer.register({
+    kind: 'exact',
+    path: '/api/kb/maintenance',
+    handler: async (req: IncomingMessage, res: ServerResponse) => {
+      try {
+        const body = await readJsonBody(req)
+        const action = String(body.action ?? '')
+        if (action === 'rebuild-fts') {
+          const rows = rebuildFts(db)
+          return sendJson(res, 200, { action, rebuilt: rows, health: checkHealth(db, kbPath(settings.dbPath)) })
+        }
+        if (action === 'health-check') {
+          return sendJson(res, 200, { action, health: checkHealth(db, kbPath(settings.dbPath)) })
+        }
+        return sendJson(res, 400, { error: `未知的维护动作「${action}」，可选：rebuild-fts / health-check` })
+      } catch (error) {
+        return sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
+      }
+    },
+  })
+
   // cordis dispose 钩子：插件卸载时关闭数据库句柄。
   return (): void => {
     db.close()
   }
+}
+
+/**
+ * 迁移数据库文件到目标路径。
+ *
+ * @returns 出错时的说明；成功返回 null。
+ */
+function migrateDatabase(from: string, to: string): string | null {
+  if (from === to) return '源路径与目标路径相同，无需迁移'
+  if (!existsSync(from)) return `当前数据库不存在：${from}`
+  if (existsSync(to)) return `目标位置已存在数据库文件，为避免覆盖已拒绝：${to}`
+  try {
+    mkdirSync(dirname(to), { recursive: true })
+    copyFileSync(from, to)
+    // WAL / SHM 若存在也一并复制，避免目标库缺失未提交事务。
+    for (const suffix of ['-wal', '-shm']) {
+      if (existsSync(`${from}${suffix}`)) {
+        try {
+          copyFileSync(`${from}${suffix}`, `${to}${suffix}`)
+        } catch {
+          // 附属文件复制失败不阻断主库迁移。
+        }
+      }
+    }
+    const size = statSync(to).size
+    if (size === 0) return '迁移后的数据库文件为空，已中止（请检查磁盘空间）'
+    return null
+  } catch (error) {
+    return `迁移失败：${error instanceof Error ? error.message : String(error)}`
+  }
+}
+
+/** stat 的安全版：路径不存在或无权限时返回 null，不抛异常。 */
+async function safeStat(path: string): Promise<Awaited<ReturnType<typeof stat>> | null> {
+  try {
+    return await stat(path)
+  } catch {
+    return null
+  }
+}
+
+/** 浏览目录时要跳过的系统/噪音目录（对选监控目录无意义，还可能很慢）。 */
+const BROWSE_SKIP = new Set([
+  '$RECYCLE.BIN', 'System Volume Information', 'node_modules', '.git',
+  '__pycache__', '.DS_Store', '$Recycle.Bin',
+])
+/** 单层最多列出的子目录数（防止超大目录一次返回过多）。 */
+const BROWSE_LIMIT = 1000
+/** 目录搜索：最大结果数、最大访问节点数、最大下探深度、时间预算（毫秒）。 */
+const SEARCH_MAX_RESULTS = 200
+const SEARCH_MAX_NODES = 6000
+const SEARCH_MAX_DEPTH = 6
+const SEARCH_TIME_BUDGET_MS = 4000
+
+/** 树节点（目录或文件）。 */
+export interface TreeNode {
+  /** 显示名（目录名或文件名）。 */
+  name: string
+  /** 相对监控根的路径（以 `/` 分隔，空串=根自身）。用于前端稳定 key。 */
+  relPath: string
+  /** 节点类型。 */
+  type: 'dir' | 'file'
+  /** 子节点（目录才有，已排序）。 */
+  children?: TreeNode[]
+  /** 文件才有：source（label/相对路径），点开内容时按它取条目。 */
+  source?: string
+  /** 文件才有：切块数。 */
+  chunks?: number
+  /** 文件才有：首块摘要（悬浮提示）。 */
+  summary?: string
+  /** 目录才有：其下文件总数（含子目录）。 */
+  fileCount?: number
+}
+
+/**
+ * 由 kb_file 状态行构造目录树。
+ *
+ * 每个监控根（root_label）成为一个顶层节点，其下按 rel_path 逐级展开目录，
+ * 末端挂文件。空目录（本轮没有任何成功文件）不会出现——这是知识库视图，
+ * 不是文件管理器，只展示已入库的内容。
+ */
+function buildTree(
+  states: readonly KbFileRow[],
+  agg: Map<string, { chunks: number; summary: string }>,
+): TreeNode[] {
+  /** label → 该根下的目录节点索引（relPath → node）。 */
+  const rootMap = new Map<string, Map<string, TreeNode>>()
+  /** label → 根节点。 */
+  const roots = new Map<string, TreeNode>()
+
+  const ensureDir = (label: string, relPath: string): TreeNode => {
+    const root = roots.get(label) ?? { name: label, relPath: '', type: 'dir' as const, children: [], fileCount: 0 }
+    roots.set(label, root)
+    let index = rootMap.get(label)
+    if (index === undefined) {
+      index = new Map()
+      rootMap.set(label, index)
+      index.set('', root)
+    }
+    const existing = index.get(relPath)
+    if (existing !== undefined) return existing
+    // 逐级确保父目录存在。
+    const parts = relPath.split('/').filter((s) => s !== '')
+    const name = parts[parts.length - 1] ?? label
+    const parentRel = parts.slice(0, -1).join('/')
+    const node: TreeNode = { name, relPath, type: 'dir', children: [], fileCount: 0 }
+    const parent = parentRel === '' ? root : ensureDir(label, parentRel)
+    parent.children = parent.children ?? []
+    parent.children.push(node)
+    index.set(relPath, node)
+    return node
+  }
+
+  for (const state of states) {
+    if (state.status !== 'ok') continue
+    const label = state.rootLabel
+    if (label === '') continue // 手工导入的条目（无根标签）不进目录树。
+    const dirRel = state.relPath.includes('/') ? state.relPath.slice(0, state.relPath.lastIndexOf('/')) : ''
+    const parent = dirRel === '' ? ensureDir(label, '') : ensureDir(label, dirRel)
+    const meta = agg.get(state.source)
+    const fileName = state.relPath.split('/').pop() ?? state.source
+    parent.children = parent.children ?? []
+    parent.children.push({
+      name: fileName,
+      relPath: state.relPath,
+      type: 'file',
+      source: state.source,
+      chunks: meta?.chunks ?? 0,
+      summary: meta?.summary ?? '',
+    })
+  }
+
+  // 汇总每个目录的文件总数并排序：目录在前、文件在后，各自按名称排。
+  const finalize = (node: TreeNode): number => {
+    let total = 0
+    for (const child of node.children ?? []) {
+      total += child.type === 'dir' ? finalize(child) : 1
+    }
+    node.fileCount = total
+    node.children?.sort((a, b) => {
+      if (a.type !== b.type) return a.type === 'dir' ? -1 : 1
+      return a.name.localeCompare(b.name, 'zh')
+    })
+    return total
+  }
+  const result = [...roots.values()]
+  for (const root of result) finalize(root)
+  result.sort((a, b) => a.name.localeCompare(b.name, 'zh'))
+  return result
 }
 
 /** 读取并解析 JSON 请求体（不设大小上限；大文件以 base64 上传时注意内存占用）。 */
@@ -383,11 +1019,6 @@ function safeJson(text: string): unknown {
   } catch {
     return text
   }
-}
-
-/** 未命中启发式时的兜底分类：归入中性的"未分类"，由用户后续手动归类。 */
-function defaultCategory(_categories: readonly string[]): string {
-  return '未分类'
 }
 
 /** 合并后的全量分类：配置默认值 ∪ 手动新建的空目录 ∪ 条目实际出现的分类。 */

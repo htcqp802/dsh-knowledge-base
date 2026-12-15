@@ -1,8 +1,8 @@
 {
   "name": "dsh-knowledge-base",
-  "version": "0.1.5",
+  "version": "0.3.0",
   "type": "module",
-  "description": "A general-purpose knowledge base plugin for DeepSeek Harness (DSH): import documents (md/txt/json/yml/docx/pdf), organize them in folders, and search with FTS5. 通用知识库插件：文件导入、目录化管理、全文检索、知识库管理 UI。",
+  "description": "A general-purpose knowledge base plugin for DeepSeek Harness (DSH): watch whole folders and auto-sync documents (md/txt/json/yml/csv/docx/xlsx/doc/xls/pdf), organize them in folders, and search with FTS5. 通用知识库插件：文件夹自动同步、全格式文档导入、目录化管理、全文检索、管理 UI。",
   "keywords": [
     "deepseek-harness",
     "dsh",
@@ -15,6 +15,10 @@
     "fts5",
     "bm25",
     "pdf",
+    "docx",
+    "xlsx",
+    "folder-watch",
+    "file-sync",
     "document-management",
     "file-import",
     "agent",
@@ -74,9 +78,12 @@
     }
   },
   "scripts": {
-    "build": "tsc --project tsconfig.json && tsdown -c tsdown.config.ts",
-    "bundle": "tsdown -c tsdown.config.ts",
-    "watch": "tsdown -c tsdown.config.ts --watch"
+    "prepare:types": "node scripts/fetch-official-types.mjs",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --project tsconfig.json --noEmit",
+    "bundle": "node scripts/build.mjs --bundle-only",
+    "watch": "node scripts/build.mjs --watch",
+    "test": "node scripts/test.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
@@ -88,9 +95,23 @@
     "@deepseek-ai/schemastery": "*",
     "react": "^18.2.0"
   },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/dsh-client-locale": { "optional": true },
+    "@deepseek-ai/dsh-client-runtime": { "optional": true },
+    "@deepseek-ai/dsh-client-ui-conversation": { "optional": true },
+    "@deepseek-ai/dsh-client-ui-slots": { "optional": true },
+    "@deepseek-ai/dsh-tools": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
+  },
   "devDependencies": {
-    "@deepseek-ai/dsh-client-web": "*",
-    "tsdown": "*"
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "esbuild": "^0.25.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.7.0"
   },
   "dependencies": {
     "pdfjs-dist": "^6.2.108"

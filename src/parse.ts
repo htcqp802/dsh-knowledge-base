@@ -3,16 +3,24 @@
  *
  * 支持的格式与解析方式（按可用性降级）：
  *   md / txt / json / yml   直读文本（零依赖）
- *   docx                    优先 macOS `textutil -convert txt`；其次 pandoc
- *   pdf                     优先 `pdftotext`（poppler）；缺失时用内置 pdfjs-dist 提取文本（跨平台，零系统依赖）
+ *   csv / tsv               内置解析：编码自动识别（UTF-8/GB18030/Big5）+ RFC 4180（零依赖）
+ *   docx / docm             Python(python-docx) → 内置解 zip 读 XML → soffice/pandoc
+ *   xlsx / xlsm             Python(openpyxl) → 内置解 zip 读 XML → soffice
+ *   doc（97-2003）          soffice → 内置 OLE2 + Word97 分片表
+ *   xls（97-2003）          soffice → 内置 OLE2 + BIFF8 → pandas/xlrd
+ *   pdf                     pdftotext → 内置 pdfjs-dist（跨平台，零系统依赖）
  *
  * 大文档按标题/段落切块，每块一条知识条目，检索更精准。
  */
 
-import { readFileSync } from 'node:fs'
 import { extname, basename, join } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { runCommand } from './subproc.ts'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  parseDocx, parseXlsx, parseLegacyDoc, parseLegacyXls,
+  type OfficeParseOptions,
+} from './office.ts'
+import { parseDelimited, decodeBuffer, csvBufferToText } from './csv.ts'
 
 export interface Chunk {
   name: string
@@ -25,13 +33,24 @@ export interface ParsedDocument {
   chunks: Chunk[]
 }
 
-/** 单块最大长度（超出按此硬切）。 */
-const CHUNK_MAX = 2000
-/** 最小块长度：小于它的相邻块会被合并，减少碎片。 */
-const MIN_CHUNK = 600
+/** 解析选项（透传给 Office 解析层）。 */
+export interface ParseOptions extends OfficeParseOptions {}
+
+/** 切块选项（来自共享配置；未提供时用默认值）。 */
+export interface ChunkOptions {
+  /** 单块最大字符数（超出硬切）。 */
+  chunkMax?: number
+  /** 最小块字符数（小于它的相邻块会被合并）。 */
+  minChunk?: number
+}
+
+/** 默认单块最大长度。 */
+const DEFAULT_CHUNK_MAX = 2000
+/** 默认最小块长度：小于它的相邻块会被合并，减少碎片。 */
+const DEFAULT_MIN_CHUNK = 600
 
 /** 读取文件文本。不支持的格式抛出带指引的错误。 */
-export async function readTextFile(filePath: string): Promise<string> {
+export async function readTextFile(filePath: string, options: ParseOptions = {}): Promise<string> {
   const ext = extname(filePath).toLowerCase()
   switch (ext) {
     case '.md':
@@ -41,18 +60,30 @@ export async function readTextFile(filePath: string): Promise<string> {
     case '.json':
     case '.yml':
     case '.yaml':
-      return readFileSync(filePath, 'utf8')
+      return (await readFile(filePath)).toString('utf8')
+    case '.csv':
+    case '.tsv':
+      return csvBufferToText(await readFile(filePath), filePath)
     case '.docx':
+    case '.docm':
+      return parseDocx(filePath, options)
+    case '.xlsx':
+    case '.xlsm':
+      return parseXlsx(filePath, options)
     case '.doc': {
-      const viaTextutil = run('textutil', ['-convert', 'txt', '-stdout', filePath])
-      if (viaTextutil.ok) return viaTextutil.stdout
-      const viaPandoc = run('pandoc', [filePath, '-t', 'plain'])
-      if (viaPandoc.ok) return viaPandoc.stdout
-      throw new Error('无法解析 docx：需要 macOS textutil 或 pandoc 之一（请安装 pandoc 后重试）')
+      // 老格式：先按扩展名当作 Word 97-2003；若实为 docx（改了扩展名）也能识别。
+      if (await looksLikeZip(filePath)) return parseDocx(filePath, options)
+      return parseLegacyDoc(filePath, options)
+    }
+    case '.xls': {
+      if (await looksLikeZip(filePath)) return parseXlsx(filePath, options)
+      return parseLegacyXls(filePath, options)
     }
     case '.pdf': {
-      const viaPdftotext = run('pdftotext', [filePath, '-'])
-      if (viaPdftotext.ok) return viaPdftotext.stdout
+      if (await hasPdftotext()) {
+        const viaPdftotext = await runCommand('pdftotext', [filePath, '-'], { timeoutMs: 30_000 })
+        if (viaPdftotext.status === 0 && viaPdftotext.stdout !== '') return viaPdftotext.stdout
+      }
       try {
         return await extractPdfWithPdfjs(filePath)
       } catch (error) {
@@ -61,7 +92,46 @@ export async function readTextFile(filePath: string): Promise<string> {
       }
     }
     default:
-      throw new Error(`暂不支持的文件类型：${ext}（支持 md/txt/json/yml/docx/pdf）`)
+      throw new Error(`暂不支持的文件类型：${ext}（支持 md/txt/json/yml/csv/docx/xlsx/doc/xls/pdf）`)
+  }
+}
+
+/** 异步读文件（宿主进程内不做同步 IO）。 */
+async function readFile(filePath: string): Promise<Buffer> {
+  const fsp = await import('node:fs/promises')
+  return fsp.readFile(filePath)
+}
+
+/**
+ * pdftotext 是否可用（结果缓存）。
+ *
+ * 多数环境没装 poppler：旧实现每个 PDF 都同步 spawn 一次注定失败的探测，
+ * 既拖慢扫描又冻结事件循环，故这里探测一次并记住结论。
+ */
+let cachedPdftotext: Promise<boolean> | undefined
+function hasPdftotext(): Promise<boolean> {
+  if (cachedPdftotext !== undefined) return cachedPdftotext
+  cachedPdftotext = runCommand(process.platform === 'win32' ? 'where' : 'which', ['pdftotext'], {
+    timeoutMs: 10_000,
+  }).then(result => result.status === 0)
+  return cachedPdftotext
+}
+
+/** 文件头是否为 zip（PK\x03\x04）——用于识别"扩展名是 .doc/.xls 但实为 OOXML"的文件。 */
+async function looksLikeZip(filePath: string): Promise<boolean> {
+  let handle: import('node:fs/promises').FileHandle | undefined
+  try {
+    const fsp = await import('node:fs/promises')
+    handle = await fsp.open(filePath, 'r')
+    const buffer = Buffer.alloc(4)
+    const { bytesRead } = await handle.read(buffer, 0, 4, 0)
+    return bytesRead === 4 && buffer[0] === 0x50 && buffer[1] === 0x4b &&
+      (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07)
+  } catch {
+    return false
+  } finally {
+    // Windows 上句柄不关会拖住后续删除/重命名（扫描器要反复读同一批文件）。
+    await handle?.close().catch(() => undefined)
   }
 }
 
@@ -71,7 +141,7 @@ async function extractPdfWithPdfjs(filePath: string): Promise<string> {
   // 提供最小 polyfill（覆盖构造/属性同步/translate/scale/rotate/multiply/inverse/transformPoint）。
   installPdfjsPolyfills()
   const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs')
-  const data = new Uint8Array(readFileSync(filePath))
+  const data = new Uint8Array(await readFile(filePath))
   const loadingTask = getDocument({
     data,
     // node 下 cmaps/字体通过 file:// URL 提供给 pdfjs（内置资源，无需网络）。
@@ -100,8 +170,16 @@ async function extractPdfWithPdfjs(filePath: string): Promise<string> {
   }
 }
 
-/** 按标题/段落切块。块上限约 2000 字符，超限硬切。 */
-export function chunkText(text: string, sourceName: string): Chunk[] {
+/**
+ * 按标题/段落切块。
+ *
+ * @param text       文档全文。
+ * @param sourceName 来源文件名（用于生成条目名前缀）。
+ * @param options    切块参数（来自共享配置，未提供则用默认 2000 / 600）。
+ */
+export function chunkText(text: string, sourceName: string, options: ChunkOptions = {}): Chunk[] {
+  const chunkMax = resolveChunkMax(options.chunkMax)
+  const minChunk = resolveMinChunk(options.minChunk, chunkMax)
   const lines = text.split(/\r?\n/)
   const chunks: Chunk[] = []
   let current: string[] = []
@@ -130,27 +208,106 @@ export function chunkText(text: string, sourceName: string): Chunk[] {
       continue
     }
     current.push(line)
-    if (current.join('\n').length >= CHUNK_MAX) flush()
+    if (current.join('\n').length >= chunkMax) flush()
   }
   flush()
 
+  // 超长单行的兜底硬切：上面只在「行边界」判断长度，若某一行自身就超过 chunkMax
+  // （典型是 CSV 长行、压缩成一行的 JSON、无换行的长文档），它会被整体塞进一个
+  // 超大块。这里按字符把它切开，保证任何块都不超过 chunkMax。
+  const normalized = splitOversizeChunks(chunks, chunkMax)
+
   // 空文件兜底：给一条占位条目，避免知识库吞掉文件却无内容可查。
-  if (chunks.length === 0) {
-    chunks.push({ name: sourceName, summary: '(文件无有效文本内容)', payload: text.slice(0, 2000) })
+  if (normalized.length === 0) {
+    normalized.push({ name: sourceName, summary: '(文件无有效文本内容)', payload: text.slice(0, chunkMax) })
   }
-  return mergeSmallChunks(chunks, sourceName)
+  return mergeSmallChunks(normalized, sourceName, chunkMax, minChunk)
+}
+
+/**
+ * 把超过 chunkMax 的块按字符硬切。
+ * 尽量在换行或句子边界处切，避免把词语截断；找不到边界才纯按长度切。
+ *
+ * 尾块过小（不足 chunkMax 的四分之一）时并入前一块，而不是单独成块——
+ * 否则调小 chunkMax 后会产生大量十几字的碎片条目，反而降低检索质量。
+ */
+function splitOversizeChunks(chunks: Chunk[], chunkMax: number): Chunk[] {
+  const out: Chunk[] = []
+  for (const chunk of chunks) {
+    if (chunk.payload.length <= chunkMax) {
+      out.push(chunk)
+      continue
+    }
+    const pieces: string[] = []
+    let rest = chunk.payload
+    while (rest.length > chunkMax) {
+      const boundary = findSplitBoundary(rest, chunkMax)
+      pieces.push(rest.slice(0, boundary))
+      rest = rest.slice(boundary)
+    }
+    if (rest !== '') {
+      // 尾块太小就并进前一块（允许略微超限，换取块的可读性）。
+      const tail = rest
+      const lastIndex = pieces.length - 1
+      if (lastIndex >= 0 && tail.trim().length < Math.floor(chunkMax / 4)) {
+        pieces[lastIndex] = `${pieces[lastIndex] ?? ''}${tail}`
+      } else {
+        pieces.push(tail)
+      }
+    }
+    for (let i = 0; i < pieces.length; i++) {
+      out.push(makeSplitChunk(chunk, pieces[i] ?? '', i))
+    }
+  }
+  return out
+}
+
+/** 在 [0, limit] 内找一个尽量自然的切点（换行 > 句号 > 空格 > 硬切）。 */
+function findSplitBoundary(text: string, limit: number): number {
+  const window = text.slice(0, limit)
+  // 优先级从高到低：换行、中文句末标点、空格。各取窗口内最后一个出现位置。
+  const candidates: Array<RegExp> = [/\n/g, /[。！？；!?;]/g, /\s/g]
+  for (const pattern of candidates) {
+    let last = -1
+    for (const match of window.matchAll(pattern)) {
+      const index = match.index ?? -1
+      if (index > 0) last = index + 1
+    }
+    // 不允许切出过小的块（至少一半长度），否则退到下一种边界。
+    if (last >= Math.floor(limit / 2)) return last
+  }
+  return limit
+}
+
+/** 由原块派生一个切片块：名称加「(续N)」区分，摘要按切片重算。 */
+function makeSplitChunk(origin: Chunk, payload: string, part: number): Chunk {
+  const body = payload.trim() === '' ? payload : payload.trim()
+  if (part === 0) {
+    return {
+      name: origin.name,
+      summary: body.slice(0, 120).replace(/\s+/g, ' ').trim(),
+      payload: body,
+    }
+  }
+  return {
+    name: `${origin.name} (续${part})`,
+    summary: body.slice(0, 120).replace(/\s+/g, ' ').trim(),
+    payload: body,
+  }
 }
 
 /**
  * 相邻小块合并：标题密集导致的碎片（如每个小标题只有一两行）合并成更完整的块，
- * 减少条目数量、提升检索命中与可读性。块不小于 MIN_CHUNK 为止（末尾不足也并入前一块）。
+ * 减少条目数量、提升检索命中与可读性。块不小于 minChunk 为止（末尾不足也并入前一块）。
+ *
+ * 合并上限用 `chunkMax * 2`：允许一个块在合并后略超上限，但不无限膨胀。
  */
-function mergeSmallChunks(chunks: Chunk[], sourceName: string): Chunk[] {
+function mergeSmallChunks(chunks: Chunk[], sourceName: string, chunkMax: number, minChunk: number): Chunk[] {
   if (chunks.length <= 1) return chunks
   const merged: Chunk[] = []
   for (const chunk of chunks) {
     const last = merged[merged.length - 1]
-    if (last !== undefined && chunk.payload.length < MIN_CHUNK && last.payload.length + chunk.payload.length <= CHUNK_MAX * 2) {
+    if (last !== undefined && chunk.payload.length < minChunk && last.payload.length + chunk.payload.length <= chunkMax * 2) {
       // 并入前一块（保留分隔），并刷新名称/摘要。
       last.payload = `${last.payload}\n\n${chunk.payload}`
       last.summary = last.payload.slice(0, 120).replace(/\s+/g, ' ').trim()
@@ -164,11 +321,28 @@ function mergeSmallChunks(chunks: Chunk[], sourceName: string): Chunk[] {
   return merged
 }
 
-/** 解析并切块一个文件。 */
-export async function parseDocument(filePath: string): Promise<ParsedDocument> {
+/** 切块上限兜底：非法/未提供时用默认值，并保证不小于 1。 */
+function resolveChunkMax(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) return DEFAULT_CHUNK_MAX
+  return Math.floor(value)
+}
+
+/** 最小块兜底：不能超过上限（否则所有块都会被合并）。 */
+function resolveMinChunk(value: number | undefined, chunkMax: number): number {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return Math.min(DEFAULT_MIN_CHUNK, chunkMax)
+  return Math.min(Math.floor(value), chunkMax)
+}
+
+/**
+ * 解析并切块一个文件。
+ *
+ * @param filePath 文件路径。
+ * @param options  解析选项（含 Office 相关的 pythonPath）与切块参数。
+ */
+export async function parseDocument(filePath: string, options: ParseOptions & ChunkOptions = {}): Promise<ParsedDocument> {
   const source = basename(filePath)
-  const text = await readTextFile(filePath)
-  const chunks = chunkText(text, source)
+  const text = await readTextFile(filePath, options)
+  const chunks = chunkText(text, source, { chunkMax: options.chunkMax, minChunk: options.minChunk })
   return { source, chunks }
 }
 
@@ -189,22 +363,6 @@ export function suggestCategory(filePath: string, text: string, categories: read
 function firstMeaningfulLine(body: string): string {
   const line = body.split('\n').find((l) => l.trim() !== '')
   return (line ?? '未命名片段').trim().slice(0, 60)
-}
-
-interface RunResult {
-  ok: boolean
-  stdout: string
-}
-
-/** 运行外部命令并捕获 stdout（静默失败）。 */
-function run(cmd: string, args: readonly string[]): RunResult {
-  try {
-    const result = spawnSync(cmd, [...args], { encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })
-    if (result.status === 0) return { ok: true, stdout: result.stdout ?? '' }
-    return { ok: false, stdout: '' }
-  } catch {
-    return { ok: false, stdout: '' }
-  }
 }
 
 /**

@@ -1,13 +1,17 @@
 # ---- 依赖 ----
 node_modules/
 *.tsbuildinfo
-# 注意：lib/（构建产物）随仓库提交——CI 的 Trusted Publishing 直接发布 lib，
-# 避免在 CI 里重装 @deepseek-ai 依赖（npm 仅有 rc 版，与本地 checkout 不一致）。
+# 注意：lib/（构建产物）随仓库提交——CI 的 Trusted Publishing 直接发布 lib。
+# 构建只需 npm install + npm run build，不再依赖官方 monorepo checkout。
+
+# ---- 官方包类型提取的中间产物（由 npm run prepare:types 生成）----
+.official-src/
 
 # ---- 本地运行数据（绝不提交）----
 .dsh-home/
 .test-workspace/
 .test-home/
+.acl-repair/
 
 # ---- 系统/编辑器 ----
 .DS_Store

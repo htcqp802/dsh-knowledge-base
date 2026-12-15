@@ -1,20 +1,44 @@
-# dsh-knowledge-base 开发 overlay（web：含知识库 UI 与 /api/kb/* 端点）
+# dsh-knowledge-base 开发 overlay（web：含知识库 UI、设置面板与 /api/kb/* 端点）
 #
-# 用法：先运行 `node scripts/link-official-deps.mjs` 链接官方 @deepseek-ai 包，
-# 并把本插件目录链接进目标 profile 的 node_modules（或用 `dsh plugin add` 安装），
-# 然后（在装有 dsh 的官方 checkout 下）：
-#   DSH_HOME=$PWD/.dsh-home dsh web --patch ./dev.cordis.yml --port 3091
+# 用法：npm install && npm run prepare:types（从本机 DSH 安装包提取官方类型），
+# 然后：
+#   DSH_HOME=$PWD/.test-workspace/.dsh-home node scripts/deploy.mjs
+#   DSH_HOME=$PWD/.test-workspace/.dsh-home dsh web --patch ./dev.cordis.yml --port 3091
+#
+# 开发期用映射模式观察自动同步；想测上传模式把 mode 改成 upload（或删掉
+# $DSH_HOME/knowledge-base/config.json 让下面的 config 重新播撒）。
 
 - insert:
-    # host 工具行（包名：走 main = src/index.ts，tsx 运行）
+    # host 工具行
     - id: knowledge-base
       name: 'dsh-knowledge-base'
       config:
-        # 默认不预置分类（通用插件）；按需在 UI 中新建目录，或在此配置。
+        # 默认不预置分类；按需在 UI 中新建目录，或在此配置。
         categories: []
+        # 监控目录：仅映射模式生效。
+        folders:
+          - path: ./.test-workspace/sync-tree
+            label: 测试文档
+            categoryDepth: 1
+        sync:
+          watch: true
+          rescanMinutes: 0     # 开发期关掉定时兜底，避免干扰
+          maxFileMB: 50
+          maxFiles: 1000
+          pythonPath: ''
 
     # Web 上传/管理端点（仅 web 组合需要）
     - id: knowledge-base-web
       name: 'dsh-knowledge-base/web'
       config:
         categories: []
+        folders:
+          - path: ./.test-workspace/sync-tree
+            label: 测试文档
+            categoryDepth: 1
+        sync:
+          watch: true
+          rescanMinutes: 0
+          maxFileMB: 50
+          maxFiles: 1000
+          pythonPath: ''
