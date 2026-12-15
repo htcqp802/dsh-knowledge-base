@@ -266,9 +266,193 @@ export function listEntries(db: DatabaseSync, category?: string, limit: number =
   return rows.map(rowToKbRow)
 }
 
+// ── 检索 ────────────────────────────────────────────────────────────────
+
+/** 词段切分符：空白与中英文标点（trigram 里空格是普通字符，必须先切开）。 */
+const SEGMENT_SPLITTER = /[\s，,、。.;；:：!！?？|｜/＼()（）[\]【】《》<>「」『』"“”‘’]+/
+
+/** 把查询串按空白与标点切成词段（去重、保留原顺序）。 */
+function splitSegments(q: string): string[] {
+  const out: string[] = []
+  for (const part of q.split(SEGMENT_SPLITTER)) {
+    if (part !== '' && !out.includes(part)) out.push(part)
+  }
+  return out
+}
+
+/** 构造 FTS5 phrase 字面量（转义内部双引号）。 */
+function ftsPhrase(s: string): string {
+  return `"${s.replaceAll('"', '""')}"`
+}
+
+/** 构造 LIKE 模式并转义 % 与 _，避免通配符误召回。 */
+function likePattern(s: string): string {
+  return `%${s.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}%`
+}
+
+/** LIKE 兜底要搜的四列（与 FTS5 索引列一致，不含 category）。 */
+const LIKE_COLUMNS = ['name', 'summary', 'payload', 'tags'] as const
+
+/** 单词段的 LIKE 条件（四列任一命中）。 */
+function likeClause(s: string): { sql: string; params: string[] } {
+  const pattern = likePattern(s)
+  return {
+    sql: `(${LIKE_COLUMNS.map((c) => `${c} LIKE ? ESCAPE '\\'`).join(' OR ')})`,
+    params: LIKE_COLUMNS.map(() => pattern),
+  }
+}
+
+/** 查询必须选出的列（与 rowToKbRow 对应）。 */
+const KB_COLUMNS = 'kb.id, kb.category, kb.name, kb.summary, kb.payload, kb.tags, kb.source, kb.updated_at'
+
+/** 词段是否能在库中命中（用于剔除无命中词段；按 category 范围探测）。 */
+function segmentHasHit(db: DatabaseSync, s: string, category?: string): boolean {
+  const short = s.length < 3
+  try {
+    if (!short) {
+      const rows = category !== undefined
+        ? db.prepare(`
+            SELECT kb.id FROM kb JOIN kb_fts ON kb_fts.rowid = kb.id
+            WHERE kb.category = ? AND kb_fts MATCH ? LIMIT 1`).get(category, ftsPhrase(s))
+        : db.prepare(`
+            SELECT kb.id FROM kb JOIN kb_fts ON kb_fts.rowid = kb.id
+            WHERE kb_fts MATCH ? LIMIT 1`).get(ftsPhrase(s))
+      return rows !== undefined
+    }
+    const clause = likeClause(s)
+    const rows = category !== undefined
+      ? db.prepare(`SELECT id FROM kb WHERE category = ? AND ${clause.sql} LIMIT 1`).get(category, ...clause.params)
+      : db.prepare(`SELECT id FROM kb WHERE ${clause.sql} LIMIT 1`).get(...clause.params)
+    return rows !== undefined
+  } catch {
+    return false
+  }
+}
+
 /**
- * 关键词检索：优先 FTS5（trigram，中文 3 字滑窗子串匹配 + BM25 相关度排序）；
- * 查询词不足 3 字符或 FTS 异常/无结果时回退 LIKE 子串匹配。可按 category 过滤。
+ * 查询一组词段。
+ *
+ * @param mode 'AND' = 全部词段都要命中；'OR' = 任一命中即可。
+ */
+function querySegments(
+  db: DatabaseSync,
+  segments: string[],
+  mode: 'AND' | 'OR',
+  category: string | undefined,
+  limit: number,
+): KbRow[] {
+  const long = segments.filter((s) => s.length >= 3)
+  const short = segments.filter((s) => s.length < 3)
+  if (long.length === 0 && short.length === 0) return []
+
+  const joinMark = mode === 'AND' ? ' AND ' : ' OR '
+
+  // 有长词段且全是长词段（或 mode=AND 时允许混短段）：FTS5 路径，按 BM25 排序。
+  if (long.length > 0 && (mode === 'AND' || short.length === 0)) {
+    try {
+      const match = long.map(ftsPhrase).join(joinMark)
+      const wheres: string[] = ['kb_fts MATCH ?']
+      const params: Array<string | number> = [match]
+      if (category !== undefined) {
+        wheres.push('kb.category = ?')
+        params.push(category)
+      }
+      if (mode === 'AND') {
+        for (const s of short) {
+          const clause = likeClause(s)
+          wheres.push(clause.sql)
+          params.push(...clause.params)
+        }
+      }
+      params.push(limit)
+      const rows = db.prepare(`
+        SELECT ${KB_COLUMNS}
+        FROM kb JOIN kb_fts ON kb_fts.rowid = kb.id
+        WHERE ${wheres.join(' AND ')}
+        ORDER BY bm25(kb_fts)
+        LIMIT ?
+      `).all(...params) as Record<string, unknown>[]
+      if (rows.length > 0) return rows.map(rowToKbRow)
+      if (mode === 'AND') return []
+    } catch {
+      // FTS 异常（如 trigram 不支持）→ 继续走 LIKE 回退。
+    }
+  }
+
+  // LIKE 路径（短词段、OR 混短段、FTS 异常）。
+  if (mode === 'AND') {
+    const wheres: string[] = []
+    const params: Array<string | number> = []
+    if (category !== undefined) {
+      wheres.push('category = ?')
+      params.push(category)
+    }
+    for (const s of segments) {
+      const clause = likeClause(s)
+      wheres.push(clause.sql)
+      params.push(...clause.params)
+    }
+    params.push(limit)
+    const rows = db.prepare(`
+      SELECT id, category, name, summary, payload, tags, source, updated_at
+      FROM kb
+      WHERE ${wheres.join(' AND ')}
+      ORDER BY updated_at DESC, id DESC
+      LIMIT ?
+    `).all(...params) as Record<string, unknown>[]
+    return rows.map(rowToKbRow)
+  }
+
+  // OR 路径（可能混合长/短词段）。
+  const ors: string[] = []
+  const params: Array<string | number> = []
+  if (long.length > 0) {
+    ors.push('(kb.id IN (SELECT rowid FROM kb_fts WHERE kb_fts MATCH ?))')
+    params.push(long.map(ftsPhrase).join(' OR '))
+  }
+  for (const s of short) {
+    const clause = likeClause(s)
+    ors.push(clause.sql)
+    params.push(...clause.params)
+  }
+  const wheres = [`(${ors.join(' OR ')})`]
+  if (category !== undefined) {
+    wheres.push('kb.category = ?')
+    params.push(category)
+  }
+  params.push(limit)
+  let rows: Record<string, unknown>[]
+  try {
+    rows = db.prepare(`
+      SELECT ${KB_COLUMNS}
+      FROM kb
+      WHERE ${wheres.join(' AND ')}
+      ORDER BY kb.updated_at DESC, kb.id DESC
+      LIMIT ?
+    `).all(...params) as Record<string, unknown>[]
+  } catch {
+    // FTS 子查询异常 → 纯 LIKE 兜底。
+    if (long.length === 0) return []
+    const likeSegs = [...long, ...short]
+    const ors2 = likeSegs.map((s) => likeClause(s))
+    const w2 = ors2.map((c) => c.sql).join(' OR ')
+    const p2: Array<string | number> = ors2.flatMap((c) => c.params)
+    const where2 = category !== undefined ? `category = ? AND (${w2})` : `(${w2})`
+    if (category !== undefined) p2.unshift(category)
+    p2.push(limit)
+    rows = db.prepare(`
+      SELECT id, category, name, summary, payload, tags, source, updated_at
+      FROM kb WHERE ${where2}
+      ORDER BY updated_at DESC, id DESC LIMIT ?
+    `).all(...p2) as Record<string, unknown>[]
+  }
+  return rows.map(rowToKbRow)
+}
+
+/**
+ * 关键词检索：先整串短语精确命中，再拆词 AND 补足；AND 无结果时逐级放宽
+ * （剔除库内无命中的词段 → 退 OR）。FTS5 使用 trigram 分词器，词段不足
+ * 3 字符或 FTS 异常时回退 LIKE 子串匹配。可按 category 过滤。
  */
 export function searchKb(db: DatabaseSync, args: KbSearchArgs): KbRow[] {
   const q = args.query.trim()
@@ -276,47 +460,72 @@ export function searchKb(db: DatabaseSync, args: KbSearchArgs): KbRow[] {
   const category = args.category !== undefined && args.category !== '' ? args.category : undefined
   const limit = args.limit ?? SETTINGS_DEFAULTS.searchLimit
 
-  // FTS5 路径（trigram 需要至少 3 个字符）。
+  // 合并结果：先到先得，按 id 去重。
+  const seen = new Set<number>()
+  const out: KbRow[] = []
+  const merge = (rows: KbRow[]): void => {
+    for (const row of rows) {
+      if (out.length >= limit) return
+      if (seen.has(row.id)) continue
+      seen.add(row.id)
+      out.push(row)
+    }
+  }
+
+  const segments = splitSegments(q)
+
+  // ① 整串短语精确命中（最高优先；trigram 需要至少 3 个字符）。
   if (q.length >= 3) {
     try {
-      const match = `"${q.replaceAll('"', '""')}"`
+      const match = ftsPhrase(q)
       const sql = category !== undefined
         ? `
-          SELECT kb.id, kb.category, kb.name, kb.summary, kb.payload, kb.tags, kb.source, kb.updated_at
+          SELECT ${KB_COLUMNS}
           FROM kb JOIN kb_fts ON kb_fts.rowid = kb.id
           WHERE kb.category = ? AND kb_fts MATCH ?
           ORDER BY bm25(kb_fts)
           LIMIT ?`
         : `
-          SELECT kb.id, kb.category, kb.name, kb.summary, kb.payload, kb.tags, kb.source, kb.updated_at
+          SELECT ${KB_COLUMNS}
           FROM kb JOIN kb_fts ON kb_fts.rowid = kb.id
           WHERE kb_fts MATCH ?
           ORDER BY bm25(kb_fts)
           LIMIT ?`
       const params: Array<string | number> = category !== undefined ? [category, match, limit] : [match, limit]
       const rows = db.prepare(sql).all(...params) as Record<string, unknown>[]
-      if (rows.length > 0) return rows.map(rowToKbRow)
+      merge(rows.map(rowToKbRow))
     } catch {
-      // FTS 异常（如 trigram 不支持）→ 回退 LIKE。
+      // FTS 异常（如 trigram 不支持）→ 后续走 LIKE 兜底。
     }
   }
 
-  // LIKE 回退。
-  const like = `%${q}%`
-  const where = category !== undefined
-    ? 'category = ? AND (name LIKE ? OR summary LIKE ? OR payload LIKE ? OR tags LIKE ?)'
-    : '(name LIKE ? OR summary LIKE ? OR payload LIKE ? OR tags LIKE ?)'
-  const params: Array<string | number> = []
-  if (category !== undefined) params.push(category)
-  params.push(like, like, like, like, limit)
-  const rows = db.prepare(`
-    SELECT id, category, name, summary, payload, tags, source, updated_at
-    FROM kb
-    WHERE ${where}
-    ORDER BY updated_at DESC, id DESC
-    LIMIT ?
-  `).all(...params) as Record<string, unknown>[]
-  return rows.map(rowToKbRow)
+  // ② 全部词段 AND 补足。
+  if (segments.length >= 2) {
+    merge(querySegments(db, segments, 'AND', category, limit))
+  }
+
+  // 已有结果即停止放宽（放宽只为避免「查不到」）。
+  if (out.length > 0) return out.slice(0, limit)
+
+  // ③ 剔除库内无命中的词段后再 AND。
+  const alive = segments.filter((s) => segmentHasHit(db, s, category))
+  if (alive.length === 0) return []
+  if (alive.length !== segments.length) {
+    merge(querySegments(db, alive, 'AND', category, limit))
+    if (out.length > 0) return out.slice(0, limit)
+  }
+
+  // ④ 退 OR（仅对仍有命中的词段）。
+  if (alive.length >= 2) {
+    merge(querySegments(db, alive, 'OR', category, limit))
+  }
+
+  // ⑤ 单段兜底（LIKE 子串）。
+  if (out.length === 0 && alive.length === 1) {
+    merge(querySegments(db, alive, 'AND', category, limit))
+  }
+
+  return out.slice(0, limit)
 }
 
 /** 删除条目（同步 FTS）。 */

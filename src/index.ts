@@ -97,7 +97,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
       '可按分类过滤。知识库内容来自 kb_import、监控目录自动扫描，或 Web 界面导入的文档。' +
       '典型用法：回答业务问题前先查知识库是否有相关资料。',
     parameters: {
-      query: { type: 'string', required: true, description: '检索关键词' },
+      query: { type: 'string', required: true, description: '检索关键词（多个关键词用空格分隔，会自动拆词匹配）' },
       category: {
         type: 'string',
         description: `按分类过滤（可选）：${config.categories.length > 0 ? config.categories.join(' / ') : '未配置分类'}`,

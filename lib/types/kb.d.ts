@@ -91,8 +91,9 @@ export declare function updateEntry(db: DatabaseSync, id: number, category: stri
  */
 export declare function listEntries(db: DatabaseSync, category?: string, limit?: number): KbRow[];
 /**
- * 关键词检索：优先 FTS5（trigram，中文 3 字滑窗子串匹配 + BM25 相关度排序）；
- * 查询词不足 3 字符或 FTS 异常/无结果时回退 LIKE 子串匹配。可按 category 过滤。
+ * 关键词检索：先整串短语精确命中，再拆词 AND 补足；AND 无结果时逐级放宽
+ * （剔除库内无命中的词段 → 退 OR）。FTS5 使用 trigram 分词器，词段不足
+ * 3 字符或 FTS 异常时回退 LIKE 子串匹配。可按 category 过滤。
  */
 export declare function searchKb(db: DatabaseSync, args: KbSearchArgs): KbRow[];
 /** 删除条目（同步 FTS）。 */
