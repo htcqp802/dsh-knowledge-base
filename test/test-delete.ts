@@ -112,11 +112,14 @@ writeFileSync(cfg.settingsFilePath(), JSON.stringify({ mode: 'mirror' }), 'utf8'
 
 const web = await import(F + 'web.ts')
 const routes = new Map<string, (req: unknown, res: unknown) => unknown>()
-web.apply({
+const fakeCtx = {
   tools: { register: () => undefined },
   webServer: { register: (e: { path: string; handler: (q: unknown, s: unknown) => unknown }) => { routes.set(e.path, e.handler) } },
   get: () => undefined,
-} as never, { categories: [], folders: [], sync: {} })
+  effect: (fn: () => (() => void) | void) => fn(),
+  inject: (_deps: unknown, cb: (ctx: unknown) => void) => cb(fakeCtx),
+}
+web.apply(fakeCtx as never, { categories: [], folders: [], sync: {} })
 
 async function call(path: string, body: unknown = {}, method = 'POST') {
   const h = routes.get(path)
@@ -169,11 +172,14 @@ const HOME2 = mkdtempSync(join(tmpdir(), 'kb-del2-'))
 process.env.DSH_HOME = HOME2
 const web2Routes = new Map<string, (req: unknown, res: unknown) => unknown>()
 const web2 = await import(F + 'web.ts')
-web2.apply({
+const fakeCtx2 = {
   tools: { register: () => undefined },
   webServer: { register: (e: { path: string; handler: (q: unknown, s: unknown) => unknown }) => { web2Routes.set(e.path, e.handler) } },
   get: () => undefined,
-} as never, { categories: [], folders: [], sync: {} })
+  effect: (fn: () => (() => void) | void) => fn(),
+  inject: (_deps: unknown, cb: (ctx: unknown) => void) => cb(fakeCtx2),
+}
+web2.apply(fakeCtx2 as never, { categories: [], folders: [], sync: {} })
 
 async function call2(path: string, body: unknown = {}, method = 'POST') {
   const h = web2Routes.get(path)

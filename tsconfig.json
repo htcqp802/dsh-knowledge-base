@@ -31,5 +31,5 @@
     "rewriteRelativeImportExtensions": true,
     "types": ["node"]
   },
-  "include": ["src", "types-stubs"]
+  "include": ["src"]
 }

@@ -79,17 +79,19 @@ DSH_ASAR_PATH=路径 node scripts/fetch-official-types.mjs
 ```
 
 脚本会做三件事：
-1. 从 6 个根包出发递归收集依赖闭包（实测 44 个包，含 peer 依赖，2.2MB）；
+1. 从 9 个根包出发递归收集依赖闭包（DSH 0.3.0 实测 49 个包，含 peer 依赖）；
 2. 提取 `package.json` / `src/` / `lib/`（源码用于编译类型，`lib/` 用于本地测试加载）；
 3. 用宽松 tsconfig 把源码编译成 `.d.ts`，改写 `package.json` 的 `types` 与
    `exports[*].types` 指向生成文件（`moduleResolution: nodenext` 只认 `exports` 里的 types）。
+    没有 `src/index.ts` 的「纯客户端」包（如 `dsh-client-ui-slots`）改用 `src/client/index.d.ts`。
 
 **不再依赖任何外部 checkout**：`tsconfig.json` 已自包含，`tsdown` 已移除，
 改用 `scripts/build.mjs`（esbuild）。原 `link-official-deps.mjs` 保留但仅作为
 「想链接官方 monorepo 源码调试」的可选路径，路径可通过 `--dir=` 或 `DSH_HARNESS_DIR` 指定。
 
-`types-stubs/client.d.ts` 存放 `dsh-client-ui-slots` / `dsh-client-runtime` 等
-**纯编译期类型包**的最小声明——它们在 `app.asar` 内不存在，运行时也不需要。
+`types-stubs/` 已删除：DSH 0.3.0 起 `dsh-client-ui-slots` / `dsh-client-ui-renderer` /
+`dsh-client-ui-settings` 都能从安装包提取真实类型（前者是 `/client` 动态插件包），
+客户端上下文直接用 `@deepseek-ai/cordis` 的 `Context`（`dsh-client-runtime` 已不存在）。
 
 ### 部署到 profile（`scripts/deploy.mjs`）
 
@@ -201,7 +203,9 @@ node --experimental-strip-types 你的测试脚本.ts
 验证 `index.ts` / `web.ts` 的装配逻辑（`apply(ctx, config)` → 注册工具/端点）时，
 需要 `node_modules/@deepseek-ai/` 下已有真实包 —— 由 `npm run prepare:types` 提供
 （它同时复制了运行时 `lib/`，所以不需要另写运行时桩）。
-`ctx` 用最小假对象即可：`{ tools: { register }, webServer: { register }, get: () => undefined }`。
+`ctx` 用最小假对象即可：`{ tools: { register }, webServer: { register }, get: () => undefined, effect: (fn) => fn(), inject: (_deps, cb) => cb(自引用) }`。
+`web.ts` 不把 `webServer` 放进 `inject`，而是在 `apply` 里 `ctx.inject(['webServer'], …)` —
+没有 Web 载体的组合（headless）该行照常激活，只是不注册端点。
 
 ### 现有验证脚本
 

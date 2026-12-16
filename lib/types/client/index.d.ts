@@ -7,10 +7,10 @@
  *
  * 端点由同插件的 host 半部（src/web.ts）在 web 组合中注册，走同源 fetch。
  */
-import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client';
+import type { Context as ClientContext } from '@deepseek-ai/cordis';
 /** 本插件拥有的字典命名空间与键集合。 */
 export type KnowledgeBaseKey = 'view.knowledgeBase' | 'settings.title' | 'settings.description';
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     interface LocaleNamespaceMap {
         'knowledge.base': KnowledgeBaseKey;
     }

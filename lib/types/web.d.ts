@@ -37,7 +37,7 @@ export interface Config {
 }
 export declare const Config: Schema<Config>;
 export declare const inject: string[];
-export declare function apply(ctx: Context, config: Config): (() => void) | void;
+export declare function apply(ctx: Context, config: Config): void;
 /** 树节点（目录或文件）。 */
 export interface TreeNode {
     /** 显示名（目录名或文件名）。 */

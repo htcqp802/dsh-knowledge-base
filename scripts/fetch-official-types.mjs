@@ -234,6 +234,9 @@ const ROOT_PACKAGES = [
   '@deepseek-ai/dsh-host-webserver',
   '@deepseek-ai/dsh-client-locale',
   '@deepseek-ai/dsh-client-ui-conversation',
+  '@deepseek-ai/dsh-client-ui-slots',
+  '@deepseek-ai/dsh-client-ui-settings',
+  '@deepseek-ai/dsh-client-ui-renderer',
 ]
 
 /** 把 types 条件放到 exports 条目的最前面（tsc 按条件顺序匹配，types 必须先命中）。 */
@@ -294,7 +297,10 @@ function main() {
     const destDir = join(targetRoot, short)
     // tsc 的 rootDir 推断会把输出放在 src/ 旁边（src/index.ts → src/index.d.ts）。
     const entryDts = join(srcDir, 'src', 'index.d.ts')
-    if (!existsSync(entryDts)) {
+    // 少数「浏览器半部为唯一入口」的包（如 dsh-client-ui-slots）没有 src/index.ts，
+    // 入口类型在 src/client/index.d.ts —— 这里一并认。
+    const clientEntryDts = join(srcDir, 'src', 'client', 'index.d.ts')
+    if (!existsSync(entryDts) && !existsSync(clientEntryDts)) {
       failed.push(short)
       continue
     }
@@ -332,7 +338,7 @@ function main() {
     if (existsSync(pkgJsonSrc)) {
       const pkg = JSON.parse(readFileSync(pkgJsonSrc, 'utf8'))
       // types 指向我们生成的文件；main 保持不变（运行时由宿主提供）。
-      pkg.types = 'src/index.d.ts'
+      pkg.types = existsSync(join(destDir, 'src', 'index.d.ts')) ? 'src/index.d.ts' : 'src/client/index.d.ts'
 
       // 关键：moduleResolution=nodenext 会**只看 exports** 里的 types 条件。
       // 官方 package.json 声明的 types 指向未发布的 .d.ts，必须改指我们生成的文件，

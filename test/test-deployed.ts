@@ -53,15 +53,19 @@ console.log('[1] 加载部署后的 web.js')
 const web = await import(`file:///${deployed.replaceAll('\\', '/')}/lib/web.js`)
 check('模块可加载', typeof web.apply === 'function', typeof web.apply)
 check('插件名正确', web.name === 'dsh-knowledge-base/web', web.name)
-check('inject 声明完整', Array.isArray(web.inject) && web.inject.includes('webServer'), JSON.stringify(web.inject))
+// webServer 已改为可选依赖（在 apply 里用 ctx.inject 等待）：headless 组合不再需要它也能激活。
+check('inject 声明完整', Array.isArray(web.inject) && web.inject.includes('tools') && !web.inject.includes('webServer'), JSON.stringify(web.inject))
 
 console.log('\n[2] 装配并检查端点')
 const routes = new Map()
-web.apply({
+const fakeCtx = {
   tools: { register: () => undefined },
   webServer: { register: (e) => { routes.set(e.path, e.handler) } },
   get: () => undefined,
-}, { categories: [], folders: [], sync: {} })
+  effect: (fn) => fn(),
+  inject: (_deps, cb) => { cb(fakeCtx); return undefined },
+}
+web.apply(fakeCtx, { categories: [], folders: [], sync: {} })
 
 check('端点总数 ≥ 15', routes.size >= 15, String(routes.size))
 for (const ep of ['/api/kb/settings', '/api/kb/maintenance', '/api/kb/delete-category', '/api/kb/list']) {

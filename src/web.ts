@@ -79,9 +79,16 @@ export const Config: Schema<Config> = Schema.object({
   }).default({}),
 })
 
-export const inject = ['tools', 'webServer', 'llm', 'agentDefaultModel']
+// webServer 是可选的：没有 Web 载体的组合（如 headless）里这一行也应正常激活，只是不注册端点。
+// 因此不把它列进 inject，而是在 apply 里用 ctx.inject(['webServer'], …) 等它就绪后再装配路由。
+export const inject = ['tools', 'llm', 'agentDefaultModel']
 
-export function apply(ctx: Context, config: Config): (() => void) | void {
+export function apply(ctx: Context, config: Config): void {
+  ctx.inject(['webServer'], (webCtx) => { setupWeb(ctx, webCtx, config) })
+}
+
+/** 在 webServer 就绪的子上下文里装配配置、数据库与全部 /api/kb/* 端点。 */
+function setupWeb(ctx: Context, webCtx: Context, config: Config): void {
   // 基础层：来自 cordis Config（管理员入口）。用户层 config.json 优先。
   const baseline: Partial<KbSettings> = {
     folders: config.folders as unknown as KbSettings['folders'],
@@ -90,7 +97,12 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
   let settings = getSettings(baseline)
 
   const db = openKb({ dbPath: settings.dbPath })
-  const { webServer } = ctx
+  // 路由通过 effect 注册：webServer 撤销或插件卸载时自动移除。
+  const webServer = {
+    register(route: Parameters<typeof webCtx.webServer.register>[0]): void {
+      webCtx.effect(() => webCtx.webServer.register(route), 'dsh-knowledge-base: web route')
+    },
+  }
   // 仅用于手动重扫端点：按需构造一次性扫描器（不调用 start，因此不注册监听）。
   const folders = normalizeFolders(settings.folders as unknown as RawFolderConfig[], process.cwd())
   const syncSpec = normalizeSync(settings.sync as unknown as RawSyncConfig)
@@ -828,9 +840,7 @@ export function apply(ctx: Context, config: Config): (() => void) | void {
   })
 
   // cordis dispose 钩子：插件卸载时关闭数据库句柄。
-  return (): void => {
-    db.close()
-  }
+  webCtx.effect(() => () => { db.close() }, 'dsh-knowledge-base: database')
 }
 
 /**

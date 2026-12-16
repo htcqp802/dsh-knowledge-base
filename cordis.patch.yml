@@ -45,10 +45,11 @@
           pythonPath: ''            # Python 解释器路径，留空自动探测
 
     # Web 端点：/api/kb/*（含设置面板用的 /api/kb/settings、/api/kb/maintenance）
-    # 与「知识库」管理 UI（仅 web 组合挂载；无 webServer 的组合自动禁用）
+    # 与「知识库」管理 UI。这一行在任意组合都激活；没有 webServer 的组合（如 headless）
+    # 只是不注册端点——不要用 `disabled: !!js ctx.get('webServer') === undefined` 之类的自禁用
+    # 表达式：DSH 0.3.0 的启动审计会在 webServer 这类后续服务就绪前判行，导致误报「未激活」。
     - id: knowledge-base-web
       name: 'dsh-knowledge-base/web'
-      disabled: !!js ctx.get('webServer') === undefined
       config:
         categories: []
         # 与 host 行保持一致：UI 用它展示监控目录并支持手动重扫。
