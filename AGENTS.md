@@ -158,6 +158,10 @@ DSH_HOME=$PWD/.dsh-home dsh web --patch dev.cordis.yml --port 3091
     - 超长单行的硬切原本不存在（只在行边界判断），调小 `chunkMax` 时会出现超大块；`splitOversizeChunks` 就是补这个。切点优先换行 > 句末标点 > 空格；尾块不足 `chunkMax/4` 时并入前一块，避免产生十几字的碎片条目。
 18. **WAL**：`openKb` 开启 `journal_mode = WAL` + `busy_timeout = 5000`，让扫描写入与 Web 读取并发不冲突。旧介质不支持时静默降级。
 19. **设置面板样式**：颜色/圆角/阴影一律用 `--dsw-alias-*` / `--dsw-radius-*` / `--dsw-shadow-*` 主题令牌，**不写死色值**（否则 light/dark 切换会破相）。新增 UI 提交前 grep 一遍 `#[0-9a-fA-F]{3,8}`。
+20. **Web 路由注册必须幂等**（`web.ts` 的 `RouteLedger`）：宿主热重载 / 原地更新插件时**不保证**「先撤旧实例、再挂新实例」——dsh 0.3.0 实测出现过新实例先激活、旧实例后释放的顺序。若直接 `webServer.register()`，
+    同一路径注册两次会抛 `webserver: duplicate exact route "..."`，**整行 activation 失败**，还会把那次插件安装/更新事务一起打断（实测让 `dsh-browser-cdp` 停在「已卸载」）。
+    因此路由走「租约栈」：新租约接管同路径的旧注册，旧租约延迟释放时不会拆掉新注册；若被接管方先死则把下层租约重挂回去；路径被第三方插件占用时只告警跳过该端点、不让整行失败。
+    租约表挂在 `webServer` 服务对象上（`Symbol.for`），跨模块重新求值也共享。**新增端点必须继续走 `webServer.register()` 包装，不要直接调 `webCtx.webServer.register()`**。回归用例见 `test/test-reload.ts`。
 
 ## 依赖说明
 
@@ -179,6 +183,7 @@ DSH_HOME=$PWD/.dsh-home dsh web --patch dev.cordis.yml --port 3091
 - [ ] headless 验证：kb_folder_sync 触发扫描 → kb_folder_status 状态正确
 - [ ] 若改了 scanner/folders：验证增量跳过、更新替换（旧内容清除）、删除差集
 - [ ] 若改了 web.ts：假 `req`/`res` 或 curl 测对应 `/api/kb/*` 端点
+- [ ] 若改了 web.ts 的路由注册：`test/test-reload.ts`（热重载顺序、第三方占用、跨模块实例）
 - [ ] 若改了模式逻辑：验证 mirror 模式下 10 个写端点全部 409、只读端点正常、上传模式不启动扫描器
 - [ ] 若改了 kb.ts 的删除/索引：`test/test-delete.ts` 覆盖（级联删除三态 + FTS 一致性）
 - [ ] 若改了 config.ts：`test/test-settings.ts` 覆盖（默认值/夹取/损坏回退/校验）
@@ -216,6 +221,8 @@ node --experimental-strip-types 你的测试脚本.ts
 | `test-settings.ts` | 配置层：默认值播撒、文件层优先、越界夹取、损坏回退、校验函数、mode 判定 |
 | `test-delete.ts` | 级联删除三态、`kb_file` 连带清理、FTS 一致性探测、模式门控（10 写端点 409）、settings/maintenance 端点 |
 | `test-mount.ts` | `apply()` 装配：两种模式下扫描器是否启动、工具级门控、配置化切块生效 |
+| `test-reload.ts` | 路由注册幂等性：热重载「先挂新后撤旧」、新实例被丢弃、第三方占用、跨模块实例 |
+| `test-deployed.ts` | 直接加载 profile 里已部署的 `lib/*.js`（检测不到 profile 时跳过） |
 | `test-yaml-coop.ts` | YAML Config 与 `config.json` 的协作与优先级 |
 
 **`.test-workspace/`（本地临时验证，gitignore，不随仓库提交）**

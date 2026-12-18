@@ -87,6 +87,133 @@ export function apply(ctx: Context, config: Config): void {
   ctx.inject(['webServer'], (webCtx) => { setupWeb(ctx, webCtx, config) })
 }
 
+/** 宿主 `webServer.register` 接受的路由描述（kind / path / handler）。 */
+type KbRoute = Parameters<Context['webServer']['register']>[0]
+
+/** 一条路由在某个 webServer 上的注册租约。 */
+interface RouteLease {
+  /** 路由描述；释放后重挂时复用同一个对象。 */
+  route: KbRoute
+  /** 宿主返回的撤销器；被更新的租约接管后置空 = 当前不占用宿主路由表。 */
+  release?: () => void
+}
+
+/**
+ * 某个 webServer 上的路由租约栈（path → 由旧到新的租约）。
+ *
+ * 为什么需要它：宿主热重载 / 原地更新插件时**不保证**「先撤旧实例、再挂新实例」。
+ * dsh 0.3.0 的插件原地更新实测出现过新实例先激活、旧实例后释放的顺序，于是同一
+ * 路径被注册两次，@deepseek-ai/dsh-host-webserver 直接抛
+ * `webserver: duplicate exact route "<path>"`——整行 activation 失败，还会连带把
+ * 插件的安装/更新事务一起打断（实测让别的插件停在「已卸载」状态）。
+ *
+ * 因此这里把注册做成幂等：新租约接管同路径的旧注册，旧租约延迟释放时不再拆掉
+ * 新注册；若被接管的那一方先死（宿主最终保留了旧实例），则把这层租约重新挂回去。
+ *
+ * 表挂在 webServer 服务对象上（而不是模块级变量）：`Symbol.for` 保证模块被重新
+ * 求值、甚至新旧两份代码同时存在时，仍命中同一张表。
+ */
+interface RouteLedger {
+  stacks: Map<string, RouteLease[]>
+}
+
+const ROUTE_LEDGER = Symbol.for('dsh-knowledge-base: webRoutes')
+
+/** 取出（必要时创建）某个 webServer 上的路由租约栈。 */
+function ledgerOf(webServer: object): RouteLedger {
+  const holder = webServer as { [ROUTE_LEDGER]?: RouteLedger }
+  let ledger = holder[ROUTE_LEDGER]
+  if (ledger === undefined) {
+    ledger = { stacks: new Map() }
+    holder[ROUTE_LEDGER] = ledger
+  }
+  return ledger
+}
+
+/** 宿主 webserver 的重复路由错误（见 dsh-host-webserver：duplicate <kind> route）。 */
+function isDuplicateRouteError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('duplicate') && error.message.includes('route')
+}
+
+/**
+ * 占用一条路由，返回属于本次装配的租约。
+ *
+ * - 同路径已有旧租约 → 先让它让位（否则宿主判定重复）；
+ * - 路径已被**别的插件**占用 → 记一条告警并跳过该端点，绝不让整行插件失效；
+ * - 其它注册错误照常抛出（那是本插件自己的 bug，必须暴露）。
+ */
+function acquireRoute(webCtx: Context, ledger: RouteLedger, route: KbRoute): RouteLease {
+  let stack = ledger.stacks.get(route.path)
+  if (stack === undefined) {
+    stack = []
+    ledger.stacks.set(route.path, stack)
+  }
+  const previous = stack[stack.length - 1]
+  if (previous?.release !== undefined) {
+    const release = previous.release
+    previous.release = undefined
+    try {
+      release()
+    } catch {
+      // 宿主可能已经撤掉它（例如整棵树被重建），忽略即可。
+    }
+  }
+
+  const lease: RouteLease = { route }
+  try {
+    lease.release = webCtx.webServer.register(route)
+  } catch (error) {
+    if (!isDuplicateRouteError(error)) throw error
+    console.warn(`[knowledge-base/web] 端点 ${route.path} 已被其它插件注册，本插件跳过该端点`)
+  }
+  stack.push(lease)
+  return lease
+}
+
+/**
+ * 释放一条租约。
+ *
+ * 关键在「谁才是当前顶层」：旧实例的延迟释放不能拆掉新实例的路由；
+ * 反过来，若新实例先被丢弃，则把下面那层（仍存活的旧实例）重新挂回宿主路由表。
+ */
+function releaseRoute(webCtx: Context, ledger: RouteLedger, lease: RouteLease): void {
+  const stack = ledger.stacks.get(lease.route.path)
+  if (stack === undefined) return
+  const index = stack.indexOf(lease)
+  if (index < 0) return
+
+  const wasTop = index === stack.length - 1
+  stack.splice(index, 1)
+
+  if (!wasTop) return // 上面还有更新的租约占着路由表，什么都不用做。
+
+  // 自己曾是顶层：先让出宿主路由表。
+  if (lease.release !== undefined) {
+    const release = lease.release
+    lease.release = undefined
+    try {
+      release()
+    } catch {
+      // 忽略：撤销失败等于路由已不在，后续按需重挂。
+    }
+  }
+
+  if (stack.length === 0) {
+    ledger.stacks.delete(lease.route.path)
+    return
+  }
+
+  // 把当前最新的租约重新挂回去（调用方就是仍存活的那个实例）。
+  const next = stack[stack.length - 1]
+  if (next.release === undefined) {
+    try {
+      next.release = webCtx.webServer.register(next.route)
+    } catch {
+      // 路径此刻被第三方占用：保持未注册，等下一次热重载再接管。
+    }
+  }
+}
+
 /** 在 webServer 就绪的子上下文里装配配置、数据库与全部 /api/kb/* 端点。 */
 function setupWeb(ctx: Context, webCtx: Context, config: Config): void {
   // 基础层：来自 cordis Config（管理员入口）。用户层 config.json 优先。
@@ -98,9 +225,14 @@ function setupWeb(ctx: Context, webCtx: Context, config: Config): void {
 
   const db = openKb({ dbPath: settings.dbPath })
   // 路由通过 effect 注册：webServer 撤销或插件卸载时自动移除。
+  // 同一路径的注册是幂等的（见 RouteLedger）：热重载不会因重复注册让整行激活失败。
+  const ledger = ledgerOf(webCtx.webServer)
   const webServer = {
-    register(route: Parameters<typeof webCtx.webServer.register>[0]): void {
-      webCtx.effect(() => webCtx.webServer.register(route), 'dsh-knowledge-base: web route')
+    register(route: KbRoute): void {
+      webCtx.effect(() => {
+        const lease = acquireRoute(webCtx, ledger, route)
+        return () => { releaseRoute(webCtx, ledger, lease) }
+      }, 'dsh-knowledge-base: web route')
     },
   }
   // 仅用于手动重扫端点：按需构造一次性扫描器（不调用 start，因此不注册监听）。
